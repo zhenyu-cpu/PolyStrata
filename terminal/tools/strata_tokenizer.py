@@ -146,6 +146,7 @@ QWEN2_PATTERN = (
 # and its runs of newlines first, and each of those by Qwen 2's pattern.
 LAGUNA_SEQUENCE = (r"[^\n]+|[\n]+", QWEN2_PATTERN)
 
+
 # The `inkling2` pre-tokenizer (Thinking Machines' Inkling 2), llama.cpp's LLAMA_VOCAB_PRE_TYPE_GPT4O: a word with
 # its capitals first or its small letters first, an English contraction kept on it, digits three at a time.  With
 # ignore_merges, as the model's tokenizer.json sets it (Hugging Face's tokenizers are the reference): a piece that is a
@@ -161,14 +162,18 @@ GPT4O_PATTERN = (
     r"|\s+"
 )
 
+# The `minicpm5` pre-tokenizer (MiniCPM5), llama.cpp's LLAMA_VOCAB_PRE_TYPE_MINICPM5: digit runs of up to three
+# first, then the GPT-4o word pattern.  The model's tokenizer.json sets ignore_merges.
+MINICPM5_SEQUENCE = (r"\p{N}{1,3}", GPT4O_PATTERN)
+
 PRE_PATTERNS = {"glm4": GLM4_PATTERN, "glm5": GLM4_PATTERN,   # every other name: QWEN35_PATTERN, as before
                 "gemma4": GEMMA4_PATTERN, "lfm2": GLM4_PATTERN, "kolibri1": QWEN2_PATTERN,
                 "qwen2": QWEN2_PATTERN, "qwen4": QWEN35_PATTERN, "inkling2": GPT4O_PATTERN}
 PRE_SEQUENCES = {"joyai-llm": DEEPSEEK3_SEQUENCE, "deepseek-v3": DEEPSEEK3_SEQUENCE, "flint": FLINT_SEQUENCE,
-                 "laguna": LAGUNA_SEQUENCE}
+                 "laguna": LAGUNA_SEQUENCE, "minicpm5": MINICPM5_SEQUENCE}
 # Qwen4 (Qwen4-35B-A3B, llama.cpp PR #33626): QWEN35_PATTERN with ignore_merges=True (tiktoken-encoded vocabulary
 # where ~201 entries cannot be reached via BPE merge chains alone).
-IGNORE_MERGES = ("glm4", "glm5", "lfm2", "inkling2", "qwen4")
+IGNORE_MERGES = ("glm4", "glm5", "lfm2", "inkling2", "qwen4", "minicpm5")
 RAW = ("gemma4",)                      # vocabularies of UTF-8 pieces
 MODELS = {"gpt2": None, "gemma4": "gemma4"}   # tokenizer.ggml.model -> the pre-tokenizer it implies, if any
 

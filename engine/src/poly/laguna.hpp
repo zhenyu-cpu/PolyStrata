@@ -18,6 +18,9 @@ namespace strata::poly {
 
 class Laguna final : public Engine {
 public:
+    /// MiniCPM5 (llama.cpp "minicpm5_moe") is Laguna's layer math with sigmoid attention gates and no query/key
+    /// norms; the file's metadata and tensors say which.  `sigmoid_gate` is that model's gate activation.
+    explicit Laguna(bool sigmoid_gate = false) : gate_sigmoid_(sigmoid_gate) {}
     size_t card_row_bytes() const override;
     void save_card_rows(int64_t first, int64_t n, uint8_t* dst) override;
     void load_card_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n) override;
@@ -84,6 +87,8 @@ private:
     RopeYarn yarn_;
     bool w_norm_ = false;     ///< the picked experts' weights are made to sum to one
     float w_scale_ = 0;       ///< and then scaled by this, when it is not 0
+    bool qk_norm_ = true;     ///< the queries and keys are RMS-normed a head (MiniCPM5: no)
+    bool gate_sigmoid_ = false;   ///< the attention gate is sigmoid (MiniCPM5) rather than softplus (Laguna)
     int window_ = 0;          ///< the tokens a window layer attends, the token itself among them; 0: no window layers
     int ring_ = 0;            ///< rows of a window layer's caches: the window and a call's tokens
     int keep_ = 0;            ///< rows of a window layer a sequence's state keeps

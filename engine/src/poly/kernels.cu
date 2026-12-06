@@ -1525,6 +1525,26 @@ __global__ void head_norm_rope_kernel(const float* __restrict__ x, int x_stride,
     }
 }
 
+// MiniCPM5's queries and keys: no norm, only the turn.  The same NeoX pairing and `at` rule as head_norm_rope_kernel.
+__global__ void head_rope_kernel(const float* __restrict__ x, int x_stride, float* __restrict__ y, int dim, int heads,
+                                 int n_rot, float theta_scale, long long pos, const long long* __restrict__ at) {
+    const float* xr = x + size_t(blockIdx.x) * x_stride;
+    float* yr = y + size_t(blockIdx.x) * dim;
+    const int tok = blockIdx.x / heads;
+    const float own = float((at ? *at : pos) + tok);
+    const int half = n_rot / 2;
+    for (int i = threadIdx.x; i < dim; i += blockDim.x) {
+        if (i >= n_rot) {
+            yr[i] = xr[i];
+            continue;
+        }
+        const int j = i < half ? i : i - half;
+        const float turn = own * powf(theta_scale, float(j));
+        const float x0 = xr[j], x1 = xr[j + half];
+        yr[i] = i < half ? x0 * cosf(turn) - x1 * sinf(turn) : x0 * sinf(turn) + x1 * cosf(turn);
+    }
+}
+
 // A launch's `last` as attn_rows() takes it: -2 is a whole call of one launch whose position is on the card (attend()),
 // which ends at the launch's last token.  p0 is the launch's first token's position.
 __device__ __forceinline__ long long attn_last(long long p0, int tokens, long long last) {
@@ -4286,6 +4306,13 @@ void head_norm_rope(const float* x, int x_stride, const float* w, float* y, int 
                     const int32_t* axes, int sections, const long long* at) {
     head_norm_rope_kernel<false><<<rows * heads, dim >= 256 ? 256 : 128, 0, cs(stream)>>>(
         x, x_stride, w, y, dim, heads, n_rot, theta_scale, freq, (long long) pos, eps, axes, sections, at, 0, RopeYarn{});
+}
+
+void head_rope(const float* x, int x_stride, float* y, int dim, int heads, int n_rot, float theta_scale, int64_t pos,
+               int rows, void* stream, const long long* at) {
+    if (rows <= 0) return;
+    head_rope_kernel<<<rows * heads, dim >= 256 ? 256 : 128, 0, cs(stream)>>>(
+        x, x_stride, y, dim, heads, n_rot, theta_scale, (long long) pos, at);
 }
 
 void head_norm_rope_yarn(const float* x, int x_stride, const float* w, float* y, int dim, int heads, int n_rot,

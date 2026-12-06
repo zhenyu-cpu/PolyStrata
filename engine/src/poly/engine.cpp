@@ -2477,15 +2477,18 @@ void Engine::load_moe(int il, bool shared) {
 }
 
 // The engine for a model file: its general.architecture says which.
-std::unique_ptr<Engine> Engine::open(const Options& o) {
+std::unique_ptr<Engine> Engine::open(Options o) {
     const Shards file(o.model);
     const MetaValue* arch = file.get("general.architecture");
     const std::string name = arch ? arch->s : std::string();
+    // MiniCPM5's fp16 attention cache rounds differently from llama.cpp's graph on this card; q8_0's
+    // dequantized read matches its greedy tokens bit for bit, and halves the cache at 256K.
+    if (name == "minicpm5_moe" && o.kv_format == KvFmt::kFp16) o.kv_format = KvFmt::kQ8_0;
     // Clover is a qwen35moe model trained to also guess a block of tokens at once (Qwen35)
     const bool qwen35 = name == "qwen35moe" || name == "clover_moe";
     const bool qwen4 = name == "qwen4exp";
     if (o.kv_format == KvFmt::kQ8_0 && !qwen35 && !qwen4 && name != "kolibri1" && name != "flint" && name != "lfm2moe" &&
-        name != "laguna" && name != "inkling2_loop" &&
+        name != "laguna" && name != "minicpm5_moe" && name != "inkling2_loop" &&
         name != "inkling2")
         throw std::runtime_error("--kv q8_0 is supported for qwen35moe, qwen4exp, kolibri1, flint, lfm2moe, laguna and "
                                  "Inkling 2 models in v1; this is a '" + name + "' model");
@@ -2562,6 +2565,7 @@ std::unique_ptr<Engine> Engine::open(const Options& o) {
         if (qwen4) return std::make_unique<Qwen4>();
 #if !defined(STRATA_GPU_METAL)
         if (name == "laguna") return std::make_unique<Laguna>();
+        if (name == "minicpm5_moe") return std::make_unique<Laguna>(true);   // MiniCPM5: sigmoid attention gate
 #endif
         throw std::runtime_error(o.model + " is a '" + name + "' model, which this engine does not run");
     };
@@ -8503,12 +8507,11 @@ void Engine::moe_rows(Layer& L, int il, int n) {
     on_cpu_.assign((size_t) n_expert_, 0);
     if (spare) {
         spare_.clear();
-        // under the RAM budget, the ones in kept_, pool_, or cold_lut only: the card gets the others through the staging buffer
-        const uint8_t* kept = kept_.empty() ? nullptr : kept_.data() + (size_t) il * n_expert_;
+        // The host can compute any expert outside VRAM: a bounded --ram-experts-mib changes only how many
+        // pages are pinned, not which experts the CPU takes.  Otherwise a smaller RAM budget would move
+        // work between the card and the CPU, and the last bits of an answer would move with it.
         for (int e = 0; e < n_expert_; ++e)
-            if (count_[(size_t) e] > 0 && !L.slot[(size_t) e] &&
-                ((!pool_ && opt_.ram_experts_mib < 0 && !bounded_pinned_) || (kept && kept[e]) ||
-                 pool_has(il, e) || has_cold_lut(il, e)))
+            if (count_[(size_t) e] > 0 && !L.slot[(size_t) e])
                 spare_.push_back(e);
         std::stable_sort(spare_.begin(), spare_.end(),
                          [&](int32_t a, int32_t b) { return count_[(size_t) a] < count_[(size_t) b]; });

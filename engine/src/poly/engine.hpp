@@ -274,7 +274,7 @@ public:
 
     /// The engine of the architecture the model file names, loaded.  Throws std::runtime_error, as do eval and
     /// the other calls that touch the device.
-    static std::unique_ptr<Engine> open(const Options& o);
+    static std::unique_ptr<Engine> open(Options o);
     void load(const Options& o);
 
     int n_vocab() const { return n_vocab_; }
