@@ -200,6 +200,16 @@ All numbers below were measured directly on `strata-poly` with greedy decoding u
 | Apple M5 Ultra (256 GB, macOS 27.2.1) | Metal | UD-Q4_K_XL | 8K → 256K NIAH | Embedded MTP (FP16 KV) | 2,206.5 → 1,228.8 | 120.8 → 105.0 | 100% PASS (8K/32K/64K/128K/256K), ~5.5 GiB KV growth |
 | Apple M5 Ultra (256 GB, macOS 27.2.1) | Metal | UD-Q4_K_XL | 8K → 256K NIAH | `--no-draft` (FP16 KV) | 1,235.0 (256K) | 63.8 / 77.7 / 92.0 / 87.1 / 75.3 | 100% PASS (8K/32K/64K/128K/256K; 256K `AMBER-4921`) |
 | AMD HIP (not yet measured on hardware) | HIP | — | — | ROCm `10.2.0a20260930` build verified | — | — | Compiled and linked cleanly; not yet run on physical AMD GPU |
+| RTX 5060 Ti (16 GB VRAM / 64 GB RAM, Windows) | CUDA 13 | GSQ-RCO IQ3_S | 256K prompt / 256K context | `--kv q8_0` | 1,282.8 | 119.8 | 256,000-token prompt; 32 tokens after it |
+
+ISTA-DASLab's GSQ-RCO IQ3_S release runs as it is. Its `IQ3_S` folder is a two-shard file: shard 1 is the
+IQ3_S trunk and shard 2 is the BF16 PLE n-gram table; `strata-poly --model` takes shard 1 and maps shard 2.
+The `ngram/` folder holds the same PLE table again. On an RTX 5060 Ti 16 GB with 64 GB RAM,
+`--max-context 262144 --kv q8_0`: a 256,000-token prompt read at 1,282.8 tokens/s, and 32 tokens after it
+wrote at 119.8 tokens/s. At 120,000 tokens the prompt read at 1,636.2 tokens/s and 32 tokens wrote at
+140.0 tokens/s. A larger `--prompt-batch` with `--stage-ring 1` read the 120,000-token prompt at 1,499.8
+tokens/s instead, and `--kv-resident 8192` read a 30,000-token prompt at 267.5 instead of 1,910.9, so neither
+is used here.
 
 ## Prompt reads on a card that holds few of the experts
 
