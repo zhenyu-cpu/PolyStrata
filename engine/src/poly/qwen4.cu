@@ -897,7 +897,8 @@ q4_qsa_merge_kernel(const float* __restrict__ part_acc, const float* __restrict_
 }
 
 // Single-pass batched sparse GQA kernel for prefill (rows > 16): grid = (n_kv, rows), block = 256.
-template <bool IS_Q8, int G_MAX>
+// G8: exactly eight query heads a KV head (Qwen4), the instance with the register path below.
+template <bool IS_Q8, int G_MAX, bool G8 = false>
 __global__ void __launch_bounds__(256)
 q4_qsa_attend_batch_kernel(const float* __restrict__ q, const uint16_t* __restrict__ keys,
                            const uint16_t* __restrict__ vals, Kvq8 kq8, Kvq8 vq8,
@@ -905,6 +906,7 @@ q4_qsa_attend_batch_kernel(const float* __restrict__ q, const uint16_t* __restri
                            float* __restrict__ out, int dim, int n_head, int n_kv, float scale, int ring) {
     __shared__ __align__(16) float sq[G_MAX][256];
     __shared__ float sp[G_MAX][kQsaChunk];
+    __shared__ __align__(16) float spt[kQsaChunk][G_MAX];  // the chunk's weights by key, for float4 reads in the V sum
     __shared__ int scell[kQsaChunk];
     __shared__ float s_m[G_MAX];
     __shared__ float s_l[G_MAX];
@@ -932,6 +934,22 @@ q4_qsa_attend_batch_kernel(const float* __restrict__ q, const uint16_t* __restri
 #pragma unroll
     for (int h = 0; h < G_MAX; ++h) acc[h] = 0.0f;
 
+    // Eight query heads a KV head (Qwen4): each lane keeps its eight dimensions of the eight queries in registers
+    // instead of reading them from shared memory for every key, and the eight dot products are summed across the warp
+    // in one transposed reduction (9 shuffles instead of 40). The pairs added are the ones warp_sum() adds (xor 16, 8,
+    // 4, 2, 1), so every score has the same bits.
+    static_assert(!G8 || G_MAX == 8, "G8 is the eight-head instance");
+    constexpr bool g8 = G8;
+    float qr[8][8];
+    if constexpr (g8) {
+        const int d0 = lane * 8;
+#pragma unroll
+        for (int h = 0; h < 8; ++h) {
+#pragma unroll
+            for (int j = 0; j < 8; ++j) qr[h][j] = (d0 < dim) ? sq[h][d0 + j] : 0.0f;
+        }
+    }
+
     for (int c0 = 0; c0 < n_ids; c0 += kQsaChunk) {
         const int n_here = min(kQsaChunk, n_ids - c0);
         if (tid < kQsaChunk) {
@@ -941,6 +959,45 @@ q4_qsa_attend_batch_kernel(const float* __restrict__ q, const uint16_t* __restri
         }
         __syncthreads();
 
+        if constexpr (g8) {
+            for (int c = warp; c < n_here; c += 8) {
+                const size_t row = (size_t) scell[c];
+                float dot[8];
+#pragma unroll
+                for (int h = 0; h < 8; ++h) dot[h] = 0.0f;
+                const int d0 = lane * 8;
+                if (d0 < dim) {
+                    float k8[8];
+                    load_k8<IS_Q8>(keys, kq8, row, kvh, n_kv, dim, d0, k8);
+#pragma unroll
+                    for (int h = 0; h < 8; ++h) {
+                        dot[h] += k8[0] * qr[h][0] + k8[1] * qr[h][1] + k8[2] * qr[h][2] + k8[3] * qr[h][3] +
+                                  k8[4] * qr[h][4] + k8[5] * qr[h][5] + k8[6] * qr[h][6] + k8[7] * qr[h][7];
+                    }
+                }
+                const bool b16 = (lane & 16) != 0;
+                float r4[4];
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const float keep = b16 ? dot[j + 4] : dot[j];
+                    const float send = b16 ? dot[j] : dot[j + 4];
+                    r4[j] = keep + __shfl_xor_sync(0xffffffffu, send, 16, WARP);
+                }
+                const bool b8 = (lane & 8) != 0;
+                float r2[2];
+#pragma unroll
+                for (int j = 0; j < 2; ++j) {
+                    const float keep = b8 ? r4[j + 2] : r4[j];
+                    const float send = b8 ? r4[j] : r4[j + 2];
+                    r2[j] = keep + __shfl_xor_sync(0xffffffffu, send, 8, WARP);
+                }
+                const bool b4 = (lane & 4) != 0;
+                float t = (b4 ? r2[1] : r2[0]) + __shfl_xor_sync(0xffffffffu, b4 ? r2[0] : r2[1], 4, WARP);
+                t += __shfl_xor_sync(0xffffffffu, t, 2, WARP);
+                t += __shfl_xor_sync(0xffffffffu, t, 1, WARP);
+                if ((lane & 3) == 0) sp[(b4 ? 1 : 0) + (b8 ? 2 : 0) + (b16 ? 4 : 0)][c] = t * scale;
+            }
+        } else
         for (int c = warp; c < n_here; c += 8) {
             const size_t row = (size_t) scell[c];
             float dot[G_MAX];
@@ -973,8 +1030,8 @@ q4_qsa_attend_batch_kernel(const float* __restrict__ q, const uint16_t* __restri
             const float w0 = (lane < n_here) ? expf(s0 - m_new) : 0.0f;
             const float w1 = (lane + 32 < n_here) ? expf(s1 - m_new) : 0.0f;
             const float l_chunk = warp_sum(w0 + w1);
-            if (lane < n_here) sp[h][lane] = w0;
-            if (lane + 32 < n_here) sp[h][lane + 32] = w1;
+            if (lane < n_here) sp[h][lane] = w0, spt[lane][h] = w0;
+            if (lane + 32 < n_here) sp[h][lane + 32] = w1, spt[lane + 32][h] = w1;
             if (lane == 0) {
                 s_alpha[h] = alpha;
                 s_m[h] = m_new;
@@ -985,9 +1042,25 @@ q4_qsa_attend_batch_kernel(const float* __restrict__ q, const uint16_t* __restri
 
         if (tid < dim) {
             for (int h = 0; h < G; ++h) acc[h] *= s_alpha[h];
-            for (int c = 0; c < n_here; ++c) {
-                const float v = load_v1<IS_Q8>(vals, vq8, (size_t) scell[c], kvh, n_kv, dim, tid);
-                for (int h = 0; h < G; ++h) acc[h] = fmaf(sp[h][c], v, acc[h]);
+            if constexpr (g8) {
+                for (int c = 0; c < n_here; ++c) {
+                    const float v = load_v1<IS_Q8>(vals, vq8, (size_t) scell[c], kvh, n_kv, dim, tid);
+                    const float4 wa = *reinterpret_cast<const float4*>(&spt[c][0]);
+                    const float4 wb = *reinterpret_cast<const float4*>(&spt[c][4]);
+                    acc[0] = fmaf(wa.x, v, acc[0]);
+                    acc[1] = fmaf(wa.y, v, acc[1]);
+                    acc[2] = fmaf(wa.z, v, acc[2]);
+                    acc[3] = fmaf(wa.w, v, acc[3]);
+                    acc[4] = fmaf(wb.x, v, acc[4]);
+                    acc[5] = fmaf(wb.y, v, acc[5]);
+                    acc[6] = fmaf(wb.z, v, acc[6]);
+                    acc[7] = fmaf(wb.w, v, acc[7]);
+                }
+            } else {
+                for (int c = 0; c < n_here; ++c) {
+                    const float v = load_v1<IS_Q8>(vals, vq8, (size_t) scell[c], kvh, n_kv, dim, tid);
+                    for (int h = 0; h < G; ++h) acc[h] = fmaf(sp[h][c], v, acc[h]);
+                }
             }
         }
         __syncthreads();
@@ -1924,6 +1997,12 @@ void q4_qsa_topk(const float* score, int score_stride, int32_t* sel_ids, int sel
     launched("q4_qsa_topk");
 }
 
+namespace {
+bool g_qsa_g8 = true;   // q4_qsa_attend_g8(): tests compare the two batch instances
+}  // namespace
+
+void q4_qsa_attend_g8(bool on) { g_qsa_g8 = on; }
+
 void q4_qsa_attend(const float* q, const uint16_t* keys, const uint16_t* vals, Kvq8 kq8, Kvq8 vq8,
                    const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
                    float* out, float* part_buf, size_t part_floats,
@@ -1966,7 +2045,16 @@ void q4_qsa_attend(const float* q, const uint16_t* keys, const uint16_t* vals, K
             part_acc, part_m, part_l, out, n_chunks, dim, n_head);
     } else {
         const dim3 blocks(n_kv, rows);
-        if (is_q8) {
+        if (G == 8 && g_qsa_g8) {
+            if (is_q8)
+                q4_qsa_attend_batch_kernel<true, 8, true><<<blocks, 256, 0, cs(stream)>>>(
+                    q, nullptr, nullptr, kq8, vq8, sel_ids, sel_cap, sel_count,
+                    out, dim, n_head, n_kv, scale, ring);
+            else
+                q4_qsa_attend_batch_kernel<false, 8, true><<<blocks, 256, 0, cs(stream)>>>(
+                    q, keys, vals, Kvq8{}, Kvq8{}, sel_ids, sel_cap, sel_count,
+                    out, dim, n_head, n_kv, scale, ring);
+        } else if (is_q8) {
             if (G <= 8)
                 q4_qsa_attend_batch_kernel<true, 8><<<blocks, 256, 0, cs(stream)>>>(
                     q, nullptr, nullptr, kq8, vq8, sel_ids, sel_cap, sel_count,
@@ -2211,6 +2299,219 @@ void q4_mul_sigmoid_q8_1(const float* att, const float* qg, void* q8, int head_d
     launch_pdl(q4_mul_sigmoid_q8_1_kernel, dim3(grid_div(d_inner, 256), rows), dim3(256), 0, cs(stream),
                att, qg, (QB*) q8, head_dim, n_head);
     launched("q4_mul_sigmoid_q8_1");
+}
+
+namespace {
+
+// ---- 7. Opt-in Looped Qwen4 Cross-Pass Bridge Kernels ----
+
+__global__ void __launch_bounds__(256)
+q4_loop_entry_prep_kernel(const float* __restrict__ anchor, const float* __restrict__ s_prev,
+                          const float* __restrict__ w_norm_s, const float* __restrict__ w_norm_a,
+                          float* __restrict__ cat_in, float* __restrict__ stats,
+                          int n_embd, int hc, float eps, int s_hat_mul_ref_rms) {
+    pdl_trigger();
+    pdl_wait();
+    __shared__ float part[8];
+    const int b = blockIdx.x;
+    const int t = b / hc;
+    const int c = b - t * hc;
+    const int tid = threadIdx.x;
+    const size_t hc_dim = (size_t) hc * (size_t) n_embd;
+    const size_t row_off = (size_t) t * hc_dim + (size_t) c * (size_t) n_embd;
+    const size_t w_off = (size_t) c * (size_t) n_embd;
+    const float* a_row = anchor + row_off;
+    const float* s_row = s_prev + row_off;
+    const float* ws = w_norm_s + w_off;
+    const float* wa = w_norm_a + w_off;
+    float* ns_out = cat_in + (size_t) t * (2 * hc_dim) + (size_t) c * (size_t) n_embd;
+    float* na_out = ns_out + hc_dim;
+
+    float ss_s = 0.0f, ss_a = 0.0f;
+    for (int d = tid; d < n_embd; d += 256) {
+        const float sv = s_row[d];
+        const float av = a_row[d];
+        ss_s += sv * sv;
+        ss_a += av * av;
+    }
+    const float rms_s = sqrtf(block_sum_256(ss_s, part) / float(n_embd) + eps);
+    const float rms_a = sqrtf(block_sum_256(ss_a, part) / float(n_embd) + eps);
+    const float inv_s = 1.0f / rms_s;
+    const float inv_a = 1.0f / rms_a;
+
+    float ss_ns = 0.0f;
+    for (int d = tid; d < n_embd; d += 256) {
+        const float ns = s_row[d] * inv_s * ws[d];
+        const float na = a_row[d] * inv_a * wa[d];
+        ns_out[d] = ns;
+        na_out[d] = na;
+        ss_ns += ns * ns;
+    }
+    const float rms_ns = sqrtf(block_sum_256(ss_ns, part) / float(n_embd) + eps);
+    if (tid == 0) {
+        stats[(size_t) b * 2 + 0] = rms_a;
+        stats[(size_t) b * 2 + 1] = s_hat_mul_ref_rms ? rms_a : (rms_a / rms_ns);
+    }
+}
+
+template <bool DELTA_RMS_MATCH>
+__global__ void __launch_bounds__(256)
+q4_loop_entry_combine_kernel(const float* __restrict__ anchor, const float* __restrict__ cat_in,
+                             const float* __restrict__ delta, const float* __restrict__ stats,
+                             const float* __restrict__ gs_tanh, const float* __restrict__ gm_eff,
+                             float* __restrict__ out,
+                             int n_embd, int hc, float eps) {
+    pdl_trigger();
+    pdl_wait();
+    __shared__ float part[8];
+    const int b = blockIdx.x;
+    const int t = b / hc;
+    const int c = b - t * hc;
+    const int tid = threadIdx.x;
+    const size_t hc_dim = (size_t) hc * (size_t) n_embd;
+    const size_t row_off = (size_t) t * hc_dim + (size_t) c * (size_t) n_embd;
+    const size_t w_off = (size_t) c * (size_t) n_embd;
+    const float* a_row = anchor + row_off;
+    const float* ns_row = cat_in + (size_t) t * (2 * hc_dim) + (size_t) c * (size_t) n_embd;
+    const float* d_row = delta + row_off;
+    const float* gs = gs_tanh + w_off;
+    const float* gm = gm_eff + w_off;
+    float* o_row = out + row_off;
+
+    const float rms_a = stats[(size_t) b * 2 + 0];
+    const float s_hat_scale = stats[(size_t) b * 2 + 1];
+    float d_scale = 1.0f;
+    if constexpr (DELTA_RMS_MATCH) {
+        float ss_d = 0.0f;
+        for (int d = tid; d < n_embd; d += 256) {
+            const float dv = d_row[d];
+            ss_d += dv * dv;
+        }
+        const float rms_d = sqrtf(block_sum_256(ss_d, part) / float(n_embd) + eps);
+        d_scale = rms_a / rms_d;
+    }
+    for (int d = tid; d < n_embd; d += 256) {
+        const float af = a_row[d];
+        const float s_hat = ns_row[d] * s_hat_scale;
+        const float dv = d_row[d] * d_scale;
+        o_row[d] = af + gs[d] * (s_hat - af) + gm[d] * dv;
+    }
+}
+
+template <bool DELTA_RMS_MATCH>
+__global__ void __launch_bounds__(256)
+q4_loop_mixer_combine_kernel(float* __restrict__ x_io, const float* __restrict__ delta,
+                             const float* __restrict__ one_plus_dk_eff, const float* __restrict__ gamma_eff,
+                             int n_embd, int hc, float eps) {
+    pdl_trigger();
+    pdl_wait();
+    __shared__ float part[8];
+    const int b = blockIdx.x;
+    const int t = b / hc;
+    const int c = b - t * hc;
+    const int tid = threadIdx.x;
+    const size_t hc_dim = (size_t) hc * (size_t) n_embd;
+    const size_t row_off = (size_t) t * hc_dim + (size_t) c * (size_t) n_embd;
+    const size_t w_off = (size_t) c * (size_t) n_embd;
+    float* x_row = x_io + row_off;
+    const float* d_row = delta + row_off;
+    const float* opdk = one_plus_dk_eff + w_off;
+    const float* gam = gamma_eff + w_off;
+
+    float d_scale = 1.0f;
+    if constexpr (DELTA_RMS_MATCH) {
+        float ss_x = 0.0f, ss_d = 0.0f;
+        for (int d = tid; d < n_embd; d += 256) {
+            const float xv = x_row[d];
+            const float dv = d_row[d];
+            ss_x += xv * xv;
+            ss_d += dv * dv;
+        }
+        const float rms_x = sqrtf(block_sum_256(ss_x, part) / float(n_embd) + eps);
+        const float rms_d = sqrtf(block_sum_256(ss_d, part) / float(n_embd) + eps);
+        d_scale = rms_x / rms_d;
+    }
+    for (int d = tid; d < n_embd; d += 256) {
+        x_row[d] = opdk[d] * x_row[d] + gam[d] * (d_row[d] * d_scale);
+    }
+}
+
+__global__ void __launch_bounds__(256)
+q4_loop_cd_hidden_kernel(float* __restrict__ s_final, const float* __restrict__ s_ref,
+                         float omega, int group_w, float eps) {
+    pdl_trigger();
+    pdl_wait();
+    __shared__ float part[8];
+    const int b = blockIdx.x;
+    const int tid = threadIdx.x;
+    const size_t off = (size_t) b * (size_t) group_w;
+    float* mf = s_final + off;
+    const float* rf = s_ref + off;
+
+    float ss_orig = 0.0f, ss_ext = 0.0f;
+    for (int i = tid; i < group_w; i += 256) {
+        const float m = mf[i];
+        const float e = m + omega * (m - rf[i]);
+        ss_orig += m * m;
+        ss_ext += e * e;
+    }
+    const float rms_orig = sqrtf(block_sum_256(ss_orig, part) / float(group_w) + eps);
+    const float rms_ext = sqrtf(block_sum_256(ss_ext, part) / float(group_w) + eps);
+    const float scale = rms_orig / rms_ext;
+    for (int i = tid; i < group_w; i += 256) {
+        const float m = mf[i];
+        mf[i] = (m + omega * (m - rf[i])) * scale;
+    }
+}
+
+}  // namespace
+
+void q4_loop_entry_prep(const float* anchor, const float* s_prev,
+                        const float* w_norm_s, const float* w_norm_a,
+                        float* cat_in, float* stats,
+                        int n_embd, int hc, int rows, float eps, bool s_hat_mul_ref_rms, void* stream) {
+    if (rows <= 0) return;
+    launch_pdl(q4_loop_entry_prep_kernel, dim3(rows * hc), dim3(256), 0, cs(stream),
+               anchor, s_prev, w_norm_s, w_norm_a, cat_in, stats, n_embd, hc, eps, s_hat_mul_ref_rms ? 1 : 0);
+    launched("q4_loop_entry_prep");
+}
+
+void q4_loop_entry_combine(const float* anchor, const float* cat_in, const float* delta, const float* stats,
+                           const float* gs_tanh, const float* gm_eff, float* out,
+                           int n_embd, int hc, int rows, float eps, bool delta_rms_match, void* stream) {
+    if (rows <= 0) return;
+    if (delta_rms_match) {
+        launch_pdl(q4_loop_entry_combine_kernel<true>, dim3(rows * hc), dim3(256), 0, cs(stream),
+                   anchor, cat_in, delta, stats, gs_tanh, gm_eff, out, n_embd, hc, eps);
+    } else {
+        launch_pdl(q4_loop_entry_combine_kernel<false>, dim3(rows * hc), dim3(256), 0, cs(stream),
+                   anchor, cat_in, delta, stats, gs_tanh, gm_eff, out, n_embd, hc, eps);
+    }
+    launched("q4_loop_entry_combine");
+}
+
+void q4_loop_mixer_combine(float* x_io, const float* delta,
+                           const float* one_plus_dk_eff, const float* gamma_eff,
+                           int n_embd, int hc, int rows, float eps, bool delta_rms_match, void* stream) {
+    if (rows <= 0) return;
+    if (delta_rms_match) {
+        launch_pdl(q4_loop_mixer_combine_kernel<true>, dim3(rows * hc), dim3(256), 0, cs(stream),
+                   x_io, delta, one_plus_dk_eff, gamma_eff, n_embd, hc, eps);
+    } else {
+        launch_pdl(q4_loop_mixer_combine_kernel<false>, dim3(rows * hc), dim3(256), 0, cs(stream),
+                   x_io, delta, one_plus_dk_eff, gamma_eff, n_embd, hc, eps);
+    }
+    launched("q4_loop_mixer_combine");
+}
+
+void q4_loop_cd_hidden(float* s_final, const float* s_ref, float omega,
+                       int n_embd, int hc, int rows, bool per_stream, float eps, void* stream) {
+    if (rows <= 0 || omega == 0.0f) return;
+    const int groups = per_stream ? (rows * hc) : rows;
+    const int group_w = per_stream ? n_embd : (hc * n_embd);
+    launch_pdl(q4_loop_cd_hidden_kernel, dim3(groups), dim3(256), 0, cs(stream),
+               s_final, s_ref, omega, group_w, eps);
+    launched("q4_loop_cd_hidden");
 }
 
 }  // namespace strata::poly
