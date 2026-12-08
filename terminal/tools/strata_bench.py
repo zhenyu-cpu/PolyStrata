@@ -14,7 +14,8 @@ real HTTP API, three runs each, medians reported:
                 of a file to the conversation and continuing from the model's own earlier replies - how many prompt
                 tokens the conversation cache reused, how many had to be read again, time to first token per turn
   5. --clients N   N requests at once (the server needs --batch for them to run together): total tok/s, p50/p95 latency
-  6. --long 32K    the same prompt test at about 32,768 tokens
+  6. --long       the same prompt test at about 32,768 tokens
+  7. --draft-workloads   fixed English, Chinese and code requests: decode speed and draft acceptance
 
 Speeds are the engine's own timings (the `timings` of the answer: prompt_per_second, predicted_per_second); time to first
 token and latency are measured by this client.  Thinking is off for the suite (--think turns it on), so the answers are
@@ -67,6 +68,15 @@ AGENT_TURNS = 5
 AGENT_WORDS = 1500
 AGENT_MIN_CONTEXT = 10240      # the last turn of the session holds about 10K tokens
 BURST_MAX_TOKENS = 128
+DRAFT_MAX_TOKENS = 256
+DRAFT_PROMPTS = {
+    "English": "Write a detailed plain-English guide to diagnosing why a houseplant's leaves turn yellow. "
+               "Cover lighting, watering, drainage, pests and seasonal changes, with examples for each.",
+    "Chinese": "请用简体中文写一篇详细的指南，说明如何排查室内植物叶片发黄。"
+               "分别讨论光照、浇水、排水、病虫害和季节变化，并给出具体例子。",
+    "Code": "Write a complete Python module for an in-memory LRU cache with per-entry expiry and an injectable clock. "
+            "Include type hints and unit tests. Return code only.",
+}
 
 
 # --------------------------------------------------------------------------------------------------------- redaction
@@ -263,10 +273,11 @@ def agent_corpus_info(files: list[tuple[str, str]]) -> dict:
 
 # ---------------------------------------------------------------------------------------------------- the suite
 class Suite:
-    def __init__(self, base, key, ctx, runs, think, log=print, want_clients=0, want_long=False, quick=False):
+    def __init__(self, base, key, ctx, runs, think, log=print, want_clients=0, want_long=False, quick=False, want_draft=False):
         self.base, self.key, self.ctx, self.runs, self.think, self.log = base, key, ctx, runs, think, log
         self.clients, self.want_long = want_clients, want_long
         self.quick = quick
+        self.want_draft = want_draft
         self.nonce = str(int(time.time()))
         self.tokens_per_word, self.overhead = 1.1, 40
         self.out: dict = {"chat": {}, "prompts": {}, "agent": {}, "clients": {}, "skipped": {}, "failures": []}
@@ -442,6 +453,35 @@ class Suite:
                                "latency_p95_s": round(pctl(lats, .95), 3) if lats else None,
                                "errors": sum(r["error_count"] for r in rows)}
 
+    def run_draft_workloads(self):
+        """Report the real HTTP draft counters separately for each language and for code."""
+        self.log(f"draft workloads: English, Chinese and code x {self.runs} runs")
+        workloads = {label: [] for label in DRAFT_PROMPTS}
+        for run in range(self.runs):
+            for label, prompt in DRAFT_PROMPTS.items():
+                messages = [{"role": "user", "content": f"[bench {self.tag('draft', label, run)}]\n{prompt}"}]
+                d = digest(chat(self.base, self.key, messages, DRAFT_MAX_TOKENS, self.think))
+                d["run"] = run
+                workloads[label].append(d)
+                if not d["ok"]:
+                    self.fail(f"draft {label}", d)
+
+        self.out["draft_workloads"] = {}
+        for label, rows in workloads.items():
+            good = [d for d in rows if d["ok"]]
+            counters = [(d["drafts_offered"], d["drafts_accepted"]) for d in good
+                        if type(d["drafts_accepted"]) is int and type(d["drafts_offered"]) is int
+                        and 0 <= d["drafts_accepted"] <= d["drafts_offered"]]
+            offered = sum(n for n, _ in counters)
+            accepted = sum(a for _, a in counters)
+            self.out["draft_workloads"][label] = {
+                "requests": rows, "decode_tps": stat(d["decode_tps"] for d in good),
+                "generated_tokens": stat(d["generated_tokens"] for d in good),
+                "drafts_offered": offered if counters else None,
+                "drafts_accepted": accepted if counters else None,
+                "counter_requests": len(counters),
+            }
+
     def run(self):
         self.warm_up()
         self.run_chat()
@@ -452,6 +492,8 @@ class Suite:
             self.run_clients(self.clients)
         if self.want_long:
             self.run_prompt(32768, "32K")
+        if self.want_draft:
+            self.run_draft_workloads()
         return self.out
 
 
@@ -467,6 +509,8 @@ def summary_metrics(out: dict) -> dict:
         m["agent re-read tokens/session"] = a.get("reread_tokens")
         m["agent turn first token (s)"] = a.get("turn_ttft_s")
         m["agent decode tok/s"] = a.get("turn_decode_tps")
+    for label, workload in out.get("draft_workloads", {}).items():
+        m[f"draft {label} decode tok/s"] = workload.get("decode_tps")
     c = out["clients"]
     if c:
         m[f"{c['clients']} clients total tok/s"] = c.get("total_tps")
@@ -1008,6 +1052,20 @@ def render_readme(res: dict) -> str:
         for d in ag["sessions"][0]:
             if d["ok"]:
                 L.append(f"| {d['turn']} | {d['prompt_tokens']} | {d['reused_tokens']} | {d['read_tokens']} | {d['prompt_tps'] or '-'} | {d['ttft_s']} | {d['decode_tps'] or '-'} |")
+    if out.get("draft_workloads"):
+        L += ["", "### Draft workloads", "",
+              f"Fixed English, Chinese and code requests, up to {DRAFT_MAX_TOKENS} new tokens each.",
+              "Acceptance is the total accepted divided by total offered over successful requests that returned both counters.",
+              "Missing counters and zero proposals do not imply zero acceptance.", "",
+              "| Workload | Decode tok/s | Output tokens | Accepted / offered | Acceptance | Requests with counters |",
+              "| --- | ---: | ---: | ---: | ---: | ---: |"]
+        for label, d in out["draft_workloads"].items():
+            offered, accepted = d["drafts_offered"], d["drafts_accepted"]
+            counts = f"{accepted} / {offered}" if offered is not None else "not reported"
+            rate = f"{accepted / offered:.1%}" if offered else "n/a"
+            good = sum(r["ok"] for r in d["requests"])
+            L.append(f"| {label} | {fmt(d['decode_tps'])} | {fmt(d['generated_tokens'], 0)} | "
+                     f"{counts} | {rate} | {d['counter_requests']} / {good} |")
     cl = out["clients"]
     if cl:
         L += ["", f"### Concurrency: {cl['clients']} clients", "",
@@ -1101,6 +1159,8 @@ def main(argv=None) -> int:
     ap.add_argument("--runs", type=int, default=3, help="runs per test (default 3)")
     ap.add_argument("--clients", type=int, default=0, metavar="N", help="also send N requests at once")
     ap.add_argument("--long", action="store_true", help="also a prompt of about 32,768 tokens")
+    ap.add_argument("--draft-workloads", action="store_true",
+                    help="also measure English, Chinese and code decode speed and draft acceptance")
     ap.add_argument("--think", action="store_true", help="leave thinking on (the default suite turns it off)")
     ap.add_argument("--out", help="where to write the results folder (default: bench/results)")
     ap.add_argument("--compare", metavar="DIR", help="a results folder (or its results.json) to put beside this run")
@@ -1166,7 +1226,8 @@ def main(argv=None) -> int:
                 return 1
         t0 = time.time()
         pre = collect_machine(base, key, cfg, a.gpu)
-        suite = Suite(base, key, pre.get("context"), max(1, a.runs), a.think, log=say, want_clients=a.clients, want_long=a.long)
+        suite = Suite(base, key, pre.get("context"), max(1, a.runs), a.think, log=say, want_clients=a.clients, want_long=a.long,
+                      want_draft=a.draft_workloads)
         slots = pre.get("parallel_slots") or 1
         if a.clients and a.clients > slots:
             say(f"Note: the server runs {slots} request(s) at a time (--batch), so {a.clients} clients will partly wait their turn.")
@@ -1179,6 +1240,7 @@ def main(argv=None) -> int:
                "params": {"runs": suite.runs, "think": a.think, "clients": a.clients, "long": a.long, "started_server": started,
                           "command": "python tools/strata_bench.py" + "".join(
                               f" {x}" for x in (f"--clients {a.clients}" if a.clients else "", "--long" if a.long else "",
+                                                "--draft-workloads" if a.draft_workloads else "",
                                                 "--think" if a.think else "", f"--runs {a.runs}" if a.runs != 3 else "") if x)},
                "elapsed_s": time.time() - t0, "machine": machine, "results": out}
         parent = Path(a.out) if a.out else (ROOT.parent / "docs" / "bench-results" if (ROOT.parent / "docs" / "bench-results").is_dir() else ROOT / "bench" / "results")
