@@ -8,6 +8,7 @@
 #include "strata/kernels/nvfp4_decode_sm120.hpp"
 #include "strata/core/defaults_026.hpp"
 #include "strata/core/expert_nibble.hpp"
+#include "strata/core/per_device_flag.hpp"
 #include "strata/core/sm75_series.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/core/sm120_series.hpp"
@@ -5887,18 +5888,23 @@ __global__ void __launch_bounds__(128) mmvq_slots_kernel(S slots, size_t row_byt
 // sm_89 (Ada).  On sm_120 (CUDA 12.8) poly_iq3_lanes_test finds about half of the outputs one rounding apart, so
 // there, and on the cards not checked, mmvq_slots_kernel stays the default.  STRATA_IQ3_LANES=0 keeps
 // mmvq_slots_kernel on every card, =1 takes the lanes kernel on every card.
-// ponytail: decided once a process, by the card current at the first launch; a split over unlike cards follows it.
+// Ask per device: a split over unlike cards must not inherit the first launch's kernel choice.
 bool iq3_lanes_on() {
-    static const bool on = [] {
-        if (const char* v = std::getenv("STRATA_IQ3_LANES"); v && *v) return v[0] != '0';
-        int dev = 0, major = 0, minor = 0;
-        if (cudaGetDevice(&dev) != cudaSuccess ||
-            cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
-            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess)
+    static const int override = [] {
+        const char* v = std::getenv("STRATA_IQ3_LANES");
+        return v && *v ? (v[0] == '0' ? 0 : 1) : -1;
+    }();
+    if (override >= 0) return override != 0;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) return false;
+    static strata::core::PerDeviceFlag<> enabled;
+    return enabled.get(dev, [](int card) {
+        int major = 0, minor = 0;
+        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, card) != cudaSuccess ||
+            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, card) != cudaSuccess)
             return false;
         return (major == 7 && minor == 5) || (major == 8 && minor == 9);
-    }();
-    return on;
+    });
 }
 // sign bits b0..b3 -> 0x01 in the bytes whose bit is set
 __device__ __forceinline__ uint32_t sign_ones(uint32_t nibble) { return (nibble * 0x00204081u) & 0x01010101u; }
