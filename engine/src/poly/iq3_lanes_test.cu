@@ -347,6 +347,13 @@ int main(int argc, char** argv) {
         test_slots_lanes(21, "IQ3_S", 2304, 2304, count);
         test_slots_lanes(18, "IQ3_XXS", 2304, 2304, count);
     }
+    // Qwen4-35B-A3B: 2048 hidden, 512 expert intermediate, top-8 routed.
+    // Cover both gate/up (separate and packed) and down at the actual expert geometry.
+    for (int count : {1, 8}) {
+        test_slots_lanes(21, "Qwen4 IQ3_S gate/up", 2048, 512, count);
+        test_slots_lanes(21, "Qwen4 IQ3_S gate|up", 2048, 1024, count);
+        test_slots_lanes(21, "Qwen4 IQ3_S down", 512, 2048, count);
+    }
     test_slots_lanes(21, "IQ3_S", 2304, 2301, 8);
     test_slots_lanes(21, "IQ3_S", 1024, 37, 3);
     test_slots_lanes(18, "IQ3_XXS", 1280, 2299, 5);
