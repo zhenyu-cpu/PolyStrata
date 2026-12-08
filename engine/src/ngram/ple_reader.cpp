@@ -460,6 +460,24 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
     }
     constexpr size_t kStackMisses = 64;
     uint32_t n_jobs = 0;
+    // Jobs arrive sorted by start page. A straddling row already reads its second page:
+    // serve a following one-page job from that buffer, but never widen the read or
+    // reuse another ticket's storage. Keep dedup_rows counting same-start-page merges.
+    const auto enqueue = [&](Job&& j) {
+        if (n_jobs != 0 && j.length == PAGE) {
+            Job& prev = m.queue.back();
+            if (prev.length == 2 * PAGE && j.offset - prev.offset == PAGE) {
+                prev.uses.reserve(prev.uses.size() + j.uses.size());
+                for (Use u : j.uses) {
+                    u.in_page += PAGE;
+                    prev.uses.push_back(u);
+                }
+                return;
+            }
+        }
+        m.queue.push_back(std::move(j));
+        ++n_jobs;
+    };
     if (n <= kStackMisses) {
         Miss misses[kStackMisses];
         size_t n_miss = 0;
@@ -502,8 +520,7 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
             j.ticket = id;
             j.uses.reserve(end - k);
             for (; k < end; ++k) j.uses.push_back(Use{misses[k].row, misses[k].in_page, misses[k].dst});
-            m.queue.push_back(std::move(j));
-            ++n_jobs;
+            enqueue(std::move(j));
         }
     } else {
         std::unordered_map<uint64_t, size_t> by_page;     // aligned offset -> index in `jobs`
@@ -542,8 +559,7 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
         }
         // Sorted by offset: prefill chunks then read the SSD in near-sequential order.
         std::sort(jobs.begin(), jobs.end(), [](const Job& a, const Job& b) { return a.offset < b.offset; });
-        n_jobs = (uint32_t) jobs.size();
-        for (Job& j : jobs) m.queue.push_back(std::move(j));
+        for (Job& j : jobs) enqueue(std::move(j));
     }
     ts.pending = n_jobs;
     const bool has_jobs = ts.pending > 0;
