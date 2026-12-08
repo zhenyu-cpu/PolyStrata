@@ -601,6 +601,26 @@ int selftest(const std::string& dir, uint32_t rb) {
             // duplicates, neighbours on one page, the first and last rows, and out-of-range rows
             check_rows(rd, {5, 5, 6, 7, 5, 0, N - 1, N, 0xFFFFFFFFu, 44, 45}, N, rb, "dedup/edges");
             if (cache == 0) {
+                // Find a straddle and a following row wholly in its second page. The expected
+                // bytes and output order are checked by check_rows; only the two-page read is needed.
+                uint32_t left = N;
+                for (uint32_t r : straddle) {
+                    const uint64_t next = HEADER + (uint64_t) (r + 1) * rb;
+                    if (next / 4096 == (next + rb - 1) / 4096) { left = r; break; }
+                }
+                CHECK(left < N, "fixture did not find a contained following row");
+                if (left < N) {
+                    for (size_t size : {size_t(2), size_t(65)}) {
+                        std::vector<uint32_t> overlap(size, N);
+                        overlap[0] = left + 1;   // reverse order also exercises the scatter back to input order
+                        overlap[1] = left;
+                        const auto before = rd.snapshot();
+                        check_rows(rd, overlap, N, rb, "contained page");
+                        const auto after = rd.snapshot();
+                        CHECK(after.reads - before.reads == 1, "contained page (%zu rows): expected one read", size);
+                        CHECK(after.bytes - before.bytes == 8192, "contained page (%zu rows): expected 8192 bytes", size);
+                    }
+                }
                 // batch sizes around the small-buffer bound (64), empty, one, and well above it; each shape twice, big and
                 // small alternating so the reusable overflow vector is reused at a smaller size too
                 for (size_t n : {(size_t) 0, (size_t) 1, (size_t) 2, (size_t) 15, (size_t) 16, (size_t) 63, (size_t) 64,
@@ -828,7 +848,9 @@ int main(int argc, char** argv) {
         if (g_fail != 0) return 1;
         const int r90 = selftest(dir, ng::ROW_BYTES);
         const int r110 = selftest(dir, 110);
-        return r90 != 0 ? r90 : r110;
+        // Qwen4 GSQ-RCO Q8_0 PLE: 128 values per row, four 34-byte blocks.
+        const int r136 = selftest(dir, 136);
+        return r90 != 0 ? r90 : (r110 != 0 ? r110 : r136);
     }
     if (!make_path.empty()) {                      // a big synthetic table, for timing --ple-io ram's fault-in
         for (int i = 0; i < k::ple_format_count(); ++i) {
