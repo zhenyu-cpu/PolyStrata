@@ -1638,7 +1638,126 @@ void Qwen4::ple(Block& B, int n) {
 
 // ---- PLE Background Page Warmup & Mixed-Type Projection Helper ----
 
+// ---- --lora: a PEFT adapter's low-rank branch beside the full-attention projections ----
+
+void Qwen4::lora_upload() {
+    lora_ = load_qwen4_lora(opt_.lora);
+    const size_t n_all = blocks_.size();
+    lora_q_.assign(n_all, LoraProj{});
+    lora_k_.assign(n_all, LoraProj{});
+    lora_v_.assign(n_all, LoraProj{});
+    lora_o_.assign(n_all, LoraProj{});
+    lora_gdno_.assign(n_all, LoraProj{});
+    lora_shd_.assign(n_all, LoraProj{});
+    const int n_q = 2 * n_head_ * head_dim_;
+    const int n_kv = n_kv_ * head_dim_;
+    const int rank = lora_.rank;
+    size_t bytes = 0;
+    int applied = 0;
+    for (const auto& [il, L] : lora_.layers) {
+        if (il < 0 || (size_t) il >= n_all)
+            throw std::runtime_error("--lora: the adapter changes block " + std::to_string(il) + "; this model has " +
+                                     std::to_string(n_all));
+        if (!runs(il)) continue;   // --layer-split: another card runs this block
+        const bool gdn_layer = blocks_[(size_t) il].gdn;
+        // kind: 0 a full-attention projection, 1 the Gated Delta Net's, 2 either
+        auto up = [&](const Qwen4LoraMatrix& m, int n_in, int n_out, LoraProj& d, const char* what, int kind) {
+            if (!m.ok()) return false;
+            if (kind == 0 && gdn_layer)
+                throw std::runtime_error("--lora: block " + std::to_string(il) + " " + what +
+                                         " is a full-attention projection, but this layer is a Gated Delta Net");
+            if (kind == 1 && !gdn_layer)
+                throw std::runtime_error("--lora: block " + std::to_string(il) + " " + what +
+                                         " is the Gated Delta Net's, but this layer is full attention");
+            if (m.n_in != n_in || m.n_out != n_out)
+                throw std::runtime_error("--lora: block " + std::to_string(il) + " " + what + " is [" +
+                                         std::to_string(m.n_out) + ", " + std::to_string(m.n_in) +
+                                         "]; this model's is [" + std::to_string(n_out) + ", " +
+                                         std::to_string(n_in) + "]");
+            d.a.p = dmalloc(m.a.size() * sizeof(float), "a LoRA adapter's A");
+            d.b.p = dmalloc(m.b.size() * sizeof(float), "a LoRA adapter's B");
+            d.a.type = d.b.type = kTypeF32;
+            d.a.n_in = n_in;
+            d.a.n_out = rank;
+            d.b.n_in = rank;
+            d.b.n_out = n_out;
+            h2d(d.a.p, m.a.data(), m.a.size() * sizeof(float));
+            h2d(d.b.p, m.b.data(), m.b.size() * sizeof(float));
+            d.n_out = n_out;
+            bytes += (m.a.size() + m.b.size()) * sizeof(float);
+            return true;
+        };
+        bool any = false;
+        any |= up(L.q, n_embd_, n_q, lora_q_[(size_t) il], "q_proj", 0);
+        any |= up(L.k, n_embd_, n_kv, lora_k_[(size_t) il], "k_proj", 0);
+        any |= up(L.v, n_embd_, n_kv, lora_v_[(size_t) il], "v_proj", 0);
+        // o_proj reads the gated attention output, n_head * head_dim wide: the query half, not q and its gate
+        any |= up(L.o, n_head_ * head_dim_, n_embd_, lora_o_[(size_t) il], "o_proj", 0);
+        any |= up(L.gdno, d_inner_, n_embd_, lora_gdno_[(size_t) il], "linear_attn.out_proj", 1);
+        any |= up(L.shd, n_ff_shexp_, n_embd_, lora_shd_[(size_t) il], "mlp.shared_expert.down_proj", 2);
+        if (lora_shd_[(size_t) il].on()) lora_shd_on_ = true;
+        if (any) ++applied;
+    }
+    if (applied == 0)
+        throw std::runtime_error("--lora: none of the adapter's blocks is one this process runs");
+    const size_t rows = (size_t) std::max({buf_rows_, rows_, 1});
+    lora_t_ = (float*) dmalloc(rows * (size_t) rank * sizeof(float), "the LoRA adapter's scratch");
+    lora_tmp_floats_ = size_t(1) << 19;   // 2 MiB: a row chunk of B (A x), the same for every projection
+    lora_tmp_ = (float*) dmalloc(lora_tmp_floats_ * sizeof(float), "the LoRA adapter's scratch");
+    lora_on_ = true;
+    sync_st("the LoRA adapter");
+    std::fprintf(stderr, "strata-poly: LoRA adapter: %d blocks, rank %d, scale %.4g, %.1f MiB in VRAM (%s)\n", applied,
+                 rank, (double) lora_.scale, (double) bytes / (1024.0 * 1024.0), lora_.path.c_str());
+}
+
+// y += scale * B (A x), the base product already in y.  B's rows go a chunk at a time so the scratch stays small.
+void Qwen4::lora_apply(const LoraProj& p, const float* x, float* y, int n) {
+    if (!lora_on_ || !p.on() || n <= 0) return;
+    lin(p.a, x, lora_t_, n);
+    const int rows = (int) std::max<size_t>(1, lora_tmp_floats_ / (size_t) p.n_out);
+    for (int off = 0; off < n; off += rows) {
+        const int m = std::min(rows, n - off);
+        lin(p.b, lora_t_ + (size_t) off * (size_t) lora_.rank, lora_tmp_, m);
+        axpy(lora_tmp_, lora_.scale, y + (size_t) off * (size_t) p.n_out, m * p.n_out, true, st_);
+    }
+}
+
+void Qwen4::lora_qproj(const Block& B, int n) {
+    if (!lora_on_) return;
+    const size_t il = (size_t) (&B - blocks_.data());
+    if (il < lora_q_.size()) lora_apply(lora_q_[il], xn_, qg_, n);
+}
+
+void Qwen4::lora_kv(const Block& B, int n) {
+    if (!lora_on_) return;
+    const size_t il = (size_t) (&B - blocks_.data());
+    if (il >= lora_k_.size()) return;
+    lora_apply(lora_k_[il], xn_, kraw_, n);
+    lora_apply(lora_v_[il], xn_, v_, n);
+}
+
+void Qwen4::lora_o(const Block& B, int n) {
+    if (!lora_on_) return;
+    const size_t il = (size_t) (&B - blocks_.data());
+    if (il < lora_o_.size()) lora_apply(lora_o_[il], att_, ao_, n);
+}
+
+// The Gated Delta Net's output projection: the same shape as o_proj, on gated_ (d_inner wide) into ao_.
+void Qwen4::lora_gdn(const Block& B, int n) {
+    if (!lora_on_) return;
+    const size_t il = (size_t) (&B - blocks_.data());
+    if (il < lora_gdno_.size()) lora_apply(lora_gdno_[il], gated_, ao_, n);
+}
+
+// The shared expert's down: on h_ (the swiglu rows) into fo_, before the shared expert's gate scales it.
+void Qwen4::lora_shared(int il, int n) {
+    if (!lora_on_ || il < 0) return;
+    const size_t i = (size_t) il;
+    if (i < lora_shd_.size()) lora_apply(lora_shd_[i], h_, fo_, n);
+}
+
 void Qwen4::on_loaded() {
+    if (!opt_.lora.empty()) lora_upload();
     if (has_ple_ && runs(ple_layer_)) start_ple_warmer();
 }
 
@@ -1745,6 +1864,7 @@ void Qwen4::gdn(Block& B, CacheSlot& S, int n) {
                             snap_bits_ ? snap_at_ + (S.s - state_) : nullptr,
                             rec_n_, snap_bits_);
         lin(B.wo, gated_, ao_, n, q_wo ? q8_ : nullptr);
+        lora_gdn(B, n);
         return;
     }
 
@@ -1798,6 +1918,7 @@ void Qwen4::gdn(Block& B, CacheSlot& S, int n) {
             gdn_step_seqs_sigmoid(qkv_, alpha, beta, fp(B.dt), fp(B.a), delta, z, fp(B.o_norm), gated_,
                                   s_dim_, v_heads_, k_heads_, n, rms_eps_, st_);
             lin(B.wo, gated_, ao_, n);
+            lora_gdn(B, n);
             return;
         }
 #endif
@@ -1813,6 +1934,7 @@ void Qwen4::gdn(Block& B, CacheSlot& S, int n) {
                              snap ? snap + (S.s - state_) : nullptr, rec_n_, snap ? 1u : 0u);
         }
         lin(B.wo, gated_, ao_, n);
+        lora_gdn(B, n);
         return;
     }
 
@@ -1827,6 +1949,7 @@ void Qwen4::gdn(Block& B, CacheSlot& S, int n) {
                      s_dim_, v_heads_, k_heads_, n, rms_eps_, st_,
                      snap_bits_ ? snap_at_ + (S.s - state_) : nullptr, rec_n_, snap_bits_);
     lin(B.wo, gated_, ao_, n);
+    lora_gdn(B, n);
 }
 
 // ---- IMRoPE positions (identical to Qwen3.5) ----
@@ -1912,6 +2035,7 @@ void Qwen4::attn_store(Block& B, CacheSlot& S, int64_t pos, int n, bool kv_proj_
         float* ys[2] = {kraw_, v_};
         if (!lin_mixed(ws, ys, 2, n)) lin_pair(B.wk, B.wv, xn_, kraw_, v_, n, xq_);
     }
+    lora_kv(B, n);
     head_norm_rope(kraw_, head_dim_, fp(B.k_norm), k_, head_dim_, n_kv_, n_rot_, theta_scale_, first, n, rms_eps_, st_,
                    nullptr, axes, sections_, at ? at + 1 : nullptr);
     if (basinkv_on()) {
@@ -2508,6 +2632,7 @@ void Qwen4::attn_run_stream(Block& B, CacheSlot& S, int slot_idx, int64_t pos, i
         idx_store_pool(B, S, pos, n);
     }
     lin(B.wq, xn_, qg_, n, xq_);
+    lora_qproj(B, n);
     head_norm_rope(qg_, 2 * head_dim_, fp(B.q_norm), q_, head_dim_, n_head_, n_rot_, theta_scale_, first, n, rms_eps_,
                    st_, nullptr, axes, sections_, nullptr);
     attn_store(B, S, pos, n);
@@ -2531,6 +2656,7 @@ void Qwen4::attn_run_stream(Block& B, CacheSlot& S, int slot_idx, int64_t pos, i
         mul_sigmoid(att_, qg_ + head_dim_, head_dim_, n * n_head_, 2 * head_dim_, false, st_);
         lin(B.wo, att_, ao_, n);
     }
+    lora_o(B, n);
 }
 
 int Qwen4::head_key(int il, int n) const {
@@ -2628,6 +2754,7 @@ void Qwen4::attn_basinkv(Block& B, CacheSlot& S, int, int64_t pos, int n) {
     const bool graph_cap = recording_ && !direct_;
     const long long* at = graph_cap ? at_ : nullptr;
     lin(B.wq, xn_, qg_, n, xq_);
+    lora_qproj(B, n);
     head_norm_rope(qg_, 2 * head_dim_, fp(B.q_norm), q_, head_dim_, n_head_, n_rot_, theta_scale_, first, n, rms_eps_,
                    st_, nullptr, axes, sections_, at ? at + 1 : nullptr);
 
@@ -2673,6 +2800,7 @@ void Qwen4::attn_basinkv(Block& B, CacheSlot& S, int, int64_t pos, int n) {
         // Long-context speculative decoding window / keep replay: compute K/V once, then step by contiguous
         // block segments so every token attends over the zero-hole sparse hot slab with exact causal ordering.
         lin_pair(B.wk, B.wv, xn_, kraw_, v_, n, xq_);
+        lora_kv(B, n);
         head_norm_rope(kraw_, head_dim_, fp(B.k_norm), k_, head_dim_, n_kv_, n_rot_, theta_scale_, first, n, rms_eps_,
                        st_, nullptr, axes, sections_, nullptr);
         const int blk_sz = basinkv_->config().block_size;
@@ -2722,6 +2850,7 @@ void Qwen4::attn_basinkv(Block& B, CacheSlot& S, int, int64_t pos, int n) {
         mul_sigmoid(att_, qg_ + head_dim_, head_dim_, n * n_head_, 2 * head_dim_, false, st_);
         lin(B.wo, att_, ao_, n);
     }
+    lora_o(B, n);
 }
 
 void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
@@ -2764,6 +2893,7 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
     }
     if (!qkv_proj_done) lin(B.wq, xn_, qg_, n, xq_);
 #endif
+    lora_qproj(B, n);
     head_norm_rope(qg_, 2 * head_dim_, fp(B.q_norm), q_, head_dim_, n_head_, n_rot_, theta_scale_, first, n, rms_eps_,
                    st_, nullptr, axes, sections_, at ? at + 1 : nullptr);
     attn_store(B, S, pos, n, qkv_proj_done);
@@ -2843,6 +2973,7 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
         mul_sigmoid(att_, qg_ + head_dim_, head_dim_, n * n_head_, 2 * head_dim_, false, st_);
         lin(B.wo, att_, ao_, n);
     }
+    lora_o(B, n);
 }
 
 void Qwen4::attn_rows(Block& B, CacheSlot& S, int, int n) {
@@ -2880,6 +3011,8 @@ void Qwen4::attn_rows(Block& B, CacheSlot& S, int, int n) {
 
     lin(B.wq, xn_, qg_, n, xq_);
     lin_pair(B.wk, B.wv, xn_, kraw_, v_, n, xq_);
+    lora_qproj(B, n);
+    lora_kv(B, n);
 
     // Check if any sequence exceeds idx_top_k_ (requiring QSA sparse path).
     bool any_sparse = false;
@@ -3006,6 +3139,7 @@ void Qwen4::attn_rows(Block& B, CacheSlot& S, int, int n) {
         mul_sigmoid(att_, qg_ + head_dim_, head_dim_, n * n_head_, 2 * head_dim_, false, st_);
         lin(B.wo, att_, ao_, n);
     }
+    lora_o(B, n);
 }
 
 // ---- Opt-in Looped Qwen4 Bridges & Layer Composition ----
@@ -3383,7 +3517,7 @@ void Qwen4::moe_shared(const Layer& L, int il, int n) {
     const Dev* ws[2] = {&L.sh_gate, &L.sh_up};
     float* ys[2] = {g_, u_};
     if (!lin_mixed(ws, ys, 2, n)) lin_pair(L.sh_gate, L.sh_up, xn_, g_, u_, n, xq_);
-    const bool q_down = L.sh_down.p && L.sh_down.type != kTypeF32 && L.sh_down.type != kTypeBF16 &&
+    const bool q_down = !lora_shd_on_ && L.sh_down.p && L.sh_down.type != kTypeF32 && L.sh_down.type != kTypeBF16 &&
                         !(mmq_ && n >= kStageRows && Mmq::fits((int) L.sh_down.type, L.sh_down.n_out, L.sh_down.n_in)) &&
                         (n_ff_shexp_ % 32 == 0);
     if (q_down) {
@@ -3393,11 +3527,12 @@ void Qwen4::moe_shared(const Layer& L, int il, int n) {
         swiglu_clamp(g_, u_, h_, n * n_ff_shexp_, clamp_shexp_[(size_t) il], st_);
         lin(L.sh_down, h_, fo_, n);
     }
+    if (lora_on_ && L.sh_down.p) lora_shared(il, n);
     if (!fuse_sh_gate(L, il, n)) lin(blocks_[(size_t) il].sh_gate_inp, xn_, sg_, n);
     if (!moe_sum_later(n)) mul_sigmoid(fo_, sg_, n_embd_, n, 1, true, st_);
 #else
     lin_pair(L.sh_gate, L.sh_up, xn_, g_, u_, n, xq_);
-    const bool q_down = (!std::isfinite(clamp_shexp_[(size_t) il]) || clamp_shexp_[(size_t) il] <= 0.f) &&
+    const bool q_down = !lora_shd_on_ && (!std::isfinite(clamp_shexp_[(size_t) il]) || clamp_shexp_[(size_t) il] <= 0.f) &&
                         n < kStageRows && L.sh_down.p &&
                         L.sh_down.type != kTypeF32 && L.sh_down.type != kTypeBF16 && (n_ff_shexp_ % 32 == 0);
     if (q_down) {
@@ -3407,6 +3542,7 @@ void Qwen4::moe_shared(const Layer& L, int il, int n) {
         swiglu_clamp(g_, u_, h_, n * n_ff_shexp_, clamp_shexp_[(size_t) il], st_);
         lin(L.sh_down, h_, fo_, n);
     }
+    if (lora_on_ && L.sh_down.p) lora_shared(il, n);
     q4_shexp_gate_mul(fp(blocks_[(size_t) il].sh_gate_inp), xn_, fo_, n_embd_, n, st_);
 #endif
 }

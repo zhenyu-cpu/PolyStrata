@@ -14,6 +14,7 @@
 #include "gdn_mma_control.hpp"
 #include "qwen4_kv_nvfp4.hpp"
 #include "qwen4_loop.hpp"
+#include "qwen4_lora.hpp"
 #if !defined(STRATA_GPU_METAL)
 #include "strata/ngram/ple_reader.hpp"
 #endif
@@ -390,6 +391,28 @@ private:
     int32_t *qsa_sel_ids_ = nullptr, *qsa_sel_count_ = nullptr;
     float *score_ = nullptr, *awork_ = nullptr, *q8w_ = nullptr, *sg_ = nullptr;
     float* cache_b_ = nullptr;   ///< --cache-bias: each layer's pick bias for the card (slots_moved())
+
+    // --lora: a PEFT adapter's low-rank branch beside the full-attention projections (lora_upload()).
+    struct LoraProj {
+        Dev a, b;        ///< A [rank, n_in], B [n_out, rank] in F32
+        int n_out = 0;
+        bool on() const { return a.p && b.p; }
+    };
+    Qwen4Lora lora_;
+    bool lora_on_ = false;
+    std::vector<LoraProj> lora_q_, lora_k_, lora_v_, lora_o_;   ///< by block index; empty off
+    std::vector<LoraProj> lora_gdno_, lora_shd_;   ///< linear_attn.out_proj, mlp.shared_expert.down_proj
+    bool lora_shd_on_ = false;                     ///< the shared expert's down has a branch: its swiglu rows must stay floats
+    float* lora_t_ = nullptr;      ///< buf_rows_ * rank: A x
+    float* lora_tmp_ = nullptr;    ///< a row chunk of B (A x)
+    size_t lora_tmp_floats_ = 0;
+    void lora_upload();
+    void lora_apply(const LoraProj& p, const float* x, float* y, int n);
+    void lora_qproj(const Block& B, int n);   ///< q_proj of one full-attention layer, on xn_ into qg_
+    void lora_kv(const Block& B, int n);      ///< k_proj/v_proj of one full-attention layer, on xn_ into kraw_/v_
+    void lora_o(const Block& B, int n);       ///< o_proj of one full-attention layer, on the gated att_ into ao_
+    void lora_gdn(const Block& B, int n);     ///< linear_attn.out_proj of one GDN layer, on gated_ into ao_
+    void lora_shared(int il, int n);          ///< mlp.shared_expert.down_proj, on the shared expert's h_ into fo_
     size_t score_floats_ = 0, work_halves_ = 0;
     bool fattn_ = false, fdec_ = false;
     int64_t fdec_from_ = 0;

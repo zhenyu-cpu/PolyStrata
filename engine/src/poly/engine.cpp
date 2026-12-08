@@ -2677,6 +2677,8 @@ std::unique_ptr<Engine> Engine::open(const Options& o) {
         throw std::runtime_error("--loop-passes and --loopcd-ref require --loop-adapter");
     if (!o.loopcd_ref.empty() && o.loopcd_ref != "first" && o.loopcd_ref != "prev")
         throw std::runtime_error("--loopcd-ref takes 'first' or 'prev'");
+    if (!o.lora.empty() && !qwen4)
+        throw std::runtime_error("--lora is Qwen4's (qwen4exp) runtime PEFT adapter; this is a '" + name + "' model");
 #if defined(STRATA_GPU_METAL)
     if (!o.loop_adapter.empty())
         throw std::runtime_error("--loop-adapter is currently supported on CUDA and HIP builds");

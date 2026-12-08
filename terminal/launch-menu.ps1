@@ -102,6 +102,12 @@ function Select-From {
 function Get-RecommendedConfig {
     param($Configs)
     for ($i = 0; $i -lt $Configs.Count; $i++) {
+        if ($Configs[$i].Name -match 'omp LoRA' -and $Configs[$i].Model -and (Test-Path -LiteralPath $Configs[$i].Model)) { return $i + 1 }
+    }
+    for ($i = 0; $i -lt $Configs.Count; $i++) {
+        if ($Configs[$i].Name -match 'LoRA' -and $Configs[$i].Model -and (Test-Path -LiteralPath $Configs[$i].Model)) { return $i + 1 }
+    }
+    for ($i = 0; $i -lt $Configs.Count; $i++) {
         if ($Configs[$i].Name -match 'nvfp4' -and $Configs[$i].Name -match 'MTP' -and $Configs[$i].Name -notmatch 'DFlash2') { return $i + 1 }
     }
     for ($i = 0; $i -lt $Configs.Count; $i++) {

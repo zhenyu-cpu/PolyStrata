@@ -2321,6 +2321,11 @@ void usage() {
                  "                         loop_adapter_mlx.json + loop_adapter_mlx.safetensors, or .safetensors)\n"
                  "  --loop-passes N        Qwen4: override loop pass count T (alias --loop-depth N; 1 = stock T=1 control)\n"
                  "  --loopcd-ref MODE      Qwen4: LoopCD-Hidden reference state ('first' = s_0 or 'prev' = s_{T-2})\n"
+                 "  --lora PATH            Qwen4 (opt-in): a Hugging Face PEFT LoRA adapter applied at run time to the\n"
+                 "                         full-attention q_proj/k_proj/v_proj/o_proj: a directory with\n"
+                 "                         adapter_config.json + adapter_model.safetensors, or the .safetensors.  The base\n"
+                 "                         weights are untouched and the low-rank delta is added in F32, so the answers\n"
+                 "                         move only by what the adapter learned; empty = off\n"
                  "  --prompt-int8          Inkling 2 on an RTX 20 (Turing): its prompt products on the int8 tensor\n"
                  "                         cores as on RTX 30 and newer, not as halves and cuBLAS (the default on\n"
                  "                         Turing): faster prompts, and the answers move more, activations int8 a\n"
@@ -2514,6 +2519,7 @@ int main(int argc, char** argv) {
         else if (a == "--loop-adapter") o.loop_adapter = val();
         else if (a == "--loop-passes" || a == "--loop-depth") o.loop_passes = std::atoi(val());
         else if (a == "--loopcd-ref") o.loopcd_ref = val();
+        else if (a == "--lora") o.lora = val();
         else if (a == "--prompt-int8") o.prompt_int8 = 1;
         else if (a == "--no-prompt-int8") o.prompt_int8 = 0;
         else if (a == "--skip-weight") o.skip_weight = (float) std::atof(val());
