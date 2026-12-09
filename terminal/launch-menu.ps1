@@ -172,16 +172,25 @@ function Start-Agent {
     $provider = Get-Provider $Config
     $modelId = "$provider/$($Config.ModelName)"
     $baseUrl = "http://127.0.0.1:$($Config.Port)/v1"
-    if ($Agent.Name -eq 'omp') {
-        $command = "Set-Location -LiteralPath '$Root'; omp --model '$modelId'"
-    } else {
-        $command = "Set-Location -LiteralPath '$Root'; " +
-                   "`$env:OPENAI_BASE_URL='$baseUrl'; `$env:OPENAI_API_KEY='local'; " +
-                   "`$env:OPENAI_MODEL='$($Config.ModelName)'; $($Agent.Name)"
+    if ($Plan) {
+        $command = if ($Agent.Name -eq 'omp') { "Set-Location -LiteralPath '$Root'; omp --model '$modelId'" }
+                   else { "Set-Location -LiteralPath '$Root'; `$env:OPENAI_BASE_URL='$baseUrl'; `$env:OPENAI_API_KEY='local'; `$env:OPENAI_MODEL='$($Config.ModelName)'; $($Agent.Name)" }
+        Write-Host "[plan] agent: $command"
+        return
     }
-    if ($Plan) { Write-Host "[plan] agent: $command"; return }
-    Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoExit', '-Command', $command) -WorkingDirectory $Root
-    Write-Host "Opened $($Agent.Name) with model $modelId." -ForegroundColor Green
+    Push-Location -LiteralPath $Root
+    try {
+        if ($Agent.Name -eq 'omp') {
+            & $Agent.Name --model $modelId
+        } else {
+            $env:OPENAI_BASE_URL = $baseUrl
+            $env:OPENAI_API_KEY = 'local'
+            $env:OPENAI_MODEL = $Config.ModelName
+            & $Agent.Name
+        }
+    } finally {
+        Pop-Location
+    }
 }
 
 $configs = @(Get-Configs)
@@ -199,7 +208,8 @@ if ($Tool) {
     $t = $tools | Where-Object { $_.Name -eq $Tool } | Select-Object -First 1
     if (-not $t) { Write-Host "Unknown tool '$Tool'. Known: $($ToolNames -join ', ')" -ForegroundColor Red; exit 2 }
     if (-not $t.Available) { Write-Host "'$Tool' is not in PATH." -ForegroundColor Red; exit 1 }
-    Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoExit', '-Command', "Set-Location -LiteralPath '$Root'; $Tool") -WorkingDirectory $Root
+    Set-Location -LiteralPath $Root
+    & $t.Name
     return
 }
 
@@ -215,7 +225,6 @@ if ($mi -lt 0) { return }
 $model = $configs[$mi]
 if (-not (Ensure-Model $model)) { Read-Host 'Press Enter' | Out-Null; return }
 
-$ti = Select-From $tools (Get-RecommendedTool $tools) 'Choose an agent'
-if ($ti -lt 0) { return }
-Start-Agent $tools[$ti] $model
+$chosenTool = $tools[(Get-RecommendedTool $tools) - 1]
+Start-Agent $chosenTool $model
 Read-Host 'Press Enter to close the launcher' | Out-Null
