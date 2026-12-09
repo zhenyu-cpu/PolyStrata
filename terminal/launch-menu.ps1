@@ -102,6 +102,9 @@ function Select-From {
 function Get-RecommendedConfig {
     param($Configs)
     for ($i = 0; $i -lt $Configs.Count; $i++) {
+        if ($Configs[$i].Name -match 'UD-Q4_K_XL' -and $Configs[$i].Name -match 'omp LoRA' -and $Configs[$i].Model -and (Test-Path -LiteralPath $Configs[$i].Model)) { return $i + 1 }
+    }
+    for ($i = 0; $i -lt $Configs.Count; $i++) {
         if ($Configs[$i].Name -match 'omp LoRA' -and $Configs[$i].Model -and (Test-Path -LiteralPath $Configs[$i].Model)) { return $i + 1 }
     }
     for ($i = 0; $i -lt $Configs.Count; $i++) {
