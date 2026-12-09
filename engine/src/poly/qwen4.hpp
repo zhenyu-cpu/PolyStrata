@@ -16,6 +16,7 @@
 #include "qwen4_loop.hpp"
 #include "qwen4_lora.hpp"
 #if !defined(STRATA_GPU_METAL)
+#include "qwen4_lm_head_sm120.hpp"
 #include "strata/ngram/ple_reader.hpp"
 #endif
 
@@ -24,6 +25,8 @@
 #include <cstdint>
 #include <memory>
 #include <thread>
+#include <deque>
+#include <unordered_set>
 #include <vector>
 
 namespace strata::poly {
@@ -49,6 +52,7 @@ protected:
     bool own_blocks() const override { return df2_ != nullptr; }
     int draft_block_cap() const override { return df2_ ? std::min(opt_.window, df2_->block_size()) : opt_.window; }
     void guess_block(int32_t token) override;
+    void on_trunk_done(int64_t pos0, int n) override;
     void on_eval_done(int64_t pos0, int n) override;
     void on_read_done(int64_t pos0, int n) override;
     void on_keep(int64_t pos0, int n) override;
@@ -68,7 +72,16 @@ protected:
     void draft_step(int32_t token, int i) override;
     size_t recurrent_floats() const override;
     bool snaps_spread() const override { return !full_snaps_; }
+    bool bells() const override { return bells_on_; }
+    bool bell_optin() const override { return bells_on_; }
+    bool bell_early_ring() const override { return bells_on_; }
     bool whole_pdl() const override { return true; }
+    bool card_route_supported() const override { return true; }
+    bool router_rows_to_host(int) const override {
+        return !(whole_rec_ && (bells_on_ || (full_graph_enabled() && !bell_)));
+    }
+    bool prepare_step_host_only(const int32_t* tokens, int n, const void** h_extra, void** d_extra,
+                                int* extra_words) override;
     bool router_bf16() const override { return true; }
     bool plain_router() const override { return ahead_slots_ > 0; }
     void router_scores(const Layer& L, int n) override;
@@ -87,6 +100,9 @@ protected:
     void begin_step(const int32_t* tokens, int n) override;
 #if !defined(STRATA_GPU_METAL)
     bool pick_guess(Likeliest* out) override;   // the 2-bit draft head (STRATA_QWEN4_DRAFT_HEAD2=1); not on Metal
+    void prepare_lm_head() override;            // opt-in STRATA_POLY_LM_HEAD_SM120=1 bit-plane LM head
+    bool try_bitplane_picks(const float* h, int rows, Likeliest* out) override;
+    void read_begins(const int32_t* tokens, int n) override;   // --ple-direct's prompt read-ahead; not on Metal
 #endif
     void on_copy_seq(int from, int to) override;
     void layer_head(Layer& L, int il, int n) override;
@@ -104,7 +120,8 @@ protected:
     void route(int il, const float* logits, int32_t token, int* ids, float* w, float* tmp) const override;
     void slots_moved() override;
     bool route_card(int il, int n, int32_t* ids, float* w) override;
-    size_t direct_file_bytes() const override { return ple_direct_ ? ple_table_bytes_ : 0; }
+    size_t direct_file_bytes() const override { return (ple_direct_ ? ple_table_bytes_ : 0) + gg_shadowed_ple_bytes_; }
+    size_t extra_file_bytes() const override { return ple_gg_bytes_; }
     bool moe_sum_later(int n) const override {
 #if defined(STRATA_GPU_METAL)
         (void) n;
@@ -237,6 +254,13 @@ private:
     };
 
     bool basinkv_on() const { return opt_.basinkv; }
+    /// --basinkv-qsa: BasinKV selects trunk blocks with the model's own QSA indexer instead of Quest/Sphere.
+    bool basinkv_qsa_on() const { return opt_.basinkv && opt_.basinkv_qsa; }
+    /// True when layer `il` uses Qwen4's own QSA indexer under BasinKV (excludes the MTP draft block `blk.40`).
+    bool layer_uses_basinkv_qsa(int il) const {
+        return basinkv_qsa_on() && il >= 0 && il < n_layer_ && il < (int) blocks_.size() &&
+               blocks_[(size_t) il].idx_block > 0;
+    }
     bool nvfp4_kv() const { return opt_.kv_format == KvFmt::kNvfp4; }
     size_t nvfp4_row_bytes() const { return kv_nvfp4_bytes_per_row(n_kv_, head_dim_); }
     int kv_ring() const { return opt_.kv_resident > 0 && opt_.kv_resident < opt_.max_context ? opt_.kv_resident : 0; }
@@ -270,9 +294,26 @@ private:
     void gr_read(const GrWeights& w, const float* r_in, float* out_mixed, void* out_xq, float* out_inj, int n);
     void gr_read_after_write(const GrWeights& w, float* r_io, const float* block_out, const float* prev_inj,
                              float* out_mixed, void* out_xq, float* out_inj, int n);
+    bool try_gr_fused(const GrWeights& w, float* r_io, const float* block_out, const float* prev_inj,
+                      float* out_mixed, void* out_xq, float* out_inj, int n);
     void gr_finish(const GrWeights& w, bool q_first, float* out_mixed, void* out_xq, float* out_inj, int n);
 
-    void prepare_ple(const int32_t* tokens, int n, bool async_stream, bool direct_metal = false);
+    void prepare_ple(const int32_t* tokens, int n, bool async_stream, bool direct_metal = false,
+                     bool upload_gpu = true);
+#if !defined(STRATA_GPU_METAL)   // the --ple-direct reader's read-ahead (the reader is not on Metal)
+    /// The direct PLE reader's rows of `token` at `pos`, the verify window's token at pos - pos_, asked for while
+    /// the guesses after it are drafted: the reads land in the reader's row cache, and the window's own read in
+    /// prepare_ple() takes them from there.  Rows only; nothing the model computes changes.
+    void ple_read_ahead(int32_t token, int64_t pos);
+    /// Waits for the reads ple_read_ahead() asked for (before the window's own read, and before the reader closes).
+    void ple_drain_ahead();
+    /// A prompt's rows read ahead (read_begins()): the chunks from ple_pr_next_ up to `to` (positions) asked for.
+    void ple_prompt_issue(int64_t to);
+    /// Waits for the prompt chunks that start before `end` (all of them: INT64_MAX).
+    void ple_prompt_drain(int64_t end);
+    /// Waits for every read ahead and forgets the prompt's (on_reset(), or a read that is not the call's).
+    void ple_ahead_reset();
+#endif
     void ple(Block& B, int n);
     void gdn(Block& B, CacheSlot& S, int n);
     void attn(Block& B, CacheSlot& S, int il, int64_t pos, int n);
@@ -289,6 +330,7 @@ private:
                          const float* idx_q = nullptr, const float* idx_pool = nullptr);
     void attn_basinkv(Block& B, CacheSlot& S, int il, int64_t pos, int n);
     void attn_basinkv_exact(CacheSlot& S, int64_t pos, int n, const float* q, float* out);
+    void basin_qsa_select(Block& B, CacheSlot& S, int64_t pos, int n, int cap = -1);
     void attn_piece(const float* q, const uint16_t* kc, const uint16_t* vc, Kvq8 kq8, Kvq8 vq8, int64_t pos, int n,
                     bool whole, float* out, float* ml_out, bool fd);
     void start_kv_stage_dma(const CacheSlot& S, int buf, int64_t row0, int m, bool wait_store = false);
@@ -341,14 +383,42 @@ private:
     size_t ple_row_bytes_ = 0;
     uint64_t ple_table_rows_ = 0;
     size_t ple_table_bytes_ = 0;   ///< the table's bytes in its file
+    uint8_t* h_ple_raw_ = nullptr;   ///< pinned [rows_, ple_n_heads_ * ple_row_bytes_] of rows the reader collected
+    std::unique_ptr<strata::GgufFile> ple_gg_;   ///< external PLE table GGUF (--ple-gguf); null when read from gg_
+    size_t ple_gg_bytes_ = 0;                    ///< file_size() of ple_gg_ (0 when null)
+    size_t gg_shadowed_ple_bytes_ = 0;           ///< unused per_layer_token_embd bytes inside gg_ when --ple-gguf overrides it
 #if !defined(STRATA_GPU_METAL)
+    static constexpr int kPleAhead = 8;                          ///< a window's tokens read ahead at most
+    std::vector<uint8_t> ple_ahead_raw_;                         ///< kPleAhead tokens' rows, the reads' landing place
+    strata::ngram::PleReader::Ticket ple_ahead_tk_[kPleAhead];   ///< the reads ple_read_ahead() has out
+    int32_t ple_ahead_tok_[kPleAhead] = {};                      ///< the window's tokens read ahead, from pos_
+    int ple_ahead_n_ = 0;                                        ///< tickets out
+    int ple_ahead_next_ = 0;                                     ///< the window's next token to read ahead
+    bool ple_ahead_ = true;                                      ///< STRATA_QWEN4_PLE_AHEAD=0: off
+    struct PleChunk {
+        int64_t p0 = 0;                           ///< its first position
+        strata::ngram::PleReader::Ticket tk;
+        std::vector<uint8_t> raw;                 ///< the reads' landing place
+    };
+    static constexpr int kPleChunk = 1024;        ///< a prompt's tokens a chunk of reads (read_begins())
+    static constexpr int kPleAheadToks = 4096;    ///< a prompt's tokens asked for ahead of the call being read
+    std::deque<PleChunk> ple_pr_;                 ///< a prompt's chunks asked for and not yet waited for (a deque: the
+                                                  ///< reader writes into their `raw` while more are added)
+    std::vector<int32_t> ple_pr_tok_;             ///< the read's tokens (images as ple_img_), from ple_pr_pos0_
+    int64_t ple_pr_pos0_ = 0, ple_pr_next_ = 0;   ///< the read's first position, and the next one to ask for
+    int ple_pr_seq_ = -1;                         ///< the sequence the read is for (bound_ at read_begins())
+    std::unordered_set<uint32_t> ple_pr_asked_;   ///< the rows the read's chunks asked for (each asked once a read)
+    /// Last of the PLE members, so that it is destroyed first: its I/O thread stops before the landing places above
+    /// (ple_ahead_raw_, ple_pr_) are freed.
     std::unique_ptr<strata::ngram::PleReader> ple_reader_;   ///< rows straight from disk (--ple-direct); null when mapped
 #endif
-    uint8_t* h_ple_raw_ = nullptr;   ///< pinned [rows_, ple_n_heads_ * ple_row_bytes_] of rows the reader collected
     bool ple_direct_ = false;        ///< the reader is open; ple_table_ stays null with it
     void* head2_ = nullptr;          ///< the output matrix's 2-bit copy for the draft block's guesses (pick_guess())
     void* head2_scratch_ = nullptr;
     int head2_rows_ = 0;
+#if !defined(STRATA_GPU_METAL)
+    Q4BitplaneHead* lm_head_sm120_ = nullptr;   ///< opt-in 4-bit bit-plane LM head (STRATA_POLY_LM_HEAD_SM120=1)
+#endif
     std::string draft_vocab_file_;   ///< opt-in curated draft vocabulary path (--draft-vocab-file / STRATA_QWEN4_DRAFT_VOCAB_FILE)
     std::vector<int32_t> draft_vocab_ids_;   ///< validated int32 token IDs from draft_vocab_file_ (empty = off)
     bool draft_head_q4_ = false;     ///< opt-in 4-bit (Q4_0) draft LM head (--draft-head-q4 / STRATA_QWEN4_DRAFT_HEAD_Q4=1)
@@ -383,6 +453,7 @@ private:
     float *gr_inj_attn_ = nullptr, *gr_inj_ffn_ = nullptr;
     unsigned* gr_q8_cnt_ = nullptr;
     void* gr_lo_q8_ = nullptr;
+    float *gr_fused_part_ = nullptr, *gr_fused_ssg_ = nullptr;
     float *ple_emb_ = nullptr, *ple_k_ = nullptr, *ple_v_ = nullptr, *ple_gated_ = nullptr, *ple_conv_in_ = nullptr;
     float *qkv_gate_ = nullptr, *proj_ = nullptr, *qkv_ = nullptr, *z_ = nullptr;
     float *beta_alpha_ = nullptr, *alpha_ = nullptr, *beta_ = nullptr, *gated_ = nullptr;
@@ -443,6 +514,10 @@ private:
     uint16_t* basin_stage_v_ = nullptr;
     int basin_stage_rows_ = 0;
     bool in_keep_replay_ = false;
+    // --basinkv-qsa: block selection from the model's own QSA indexer (trunk layers only; per-layer reduced score
+    // planes live inside BasinKvPool so background selection across layers never aliases)
+    float* basin_qsa_buf_ = nullptr;   ///< [max_context / min_idx_block] one QSA score per index block, device (st_ only)
+    int basin_bscore_blocks_ = 0;
 
     // Optional external DFlash2 speculative block drafter (--draft-model / --dflash2)
     std::unique_ptr<DFlash2Drafter> df2_;
@@ -453,9 +528,13 @@ private:
     void* ev_df2_tap_ = nullptr;
     int64_t df2_pending_pos0_ = 0;
     int df2_pending_n_ = 0;
+    int64_t df2_early_pos0_ = 0;
+    int df2_early_n_ = 0;
     int df2_row_off_ = 0;
+    bool df2_early_commit_ = false;
     bool df2_in_replay_ = false;
     bool df2_ring_dirty_ = false;
+    bool bells_on_ = false;        ///< opt-in STRATA_QWEN4_BELL=1: GPU doorbell for partial-VRAM spill
     bool full_snaps_ = false;
 
     // Opt-in Looped Qwen4 state (--loop-adapter)

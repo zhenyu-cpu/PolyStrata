@@ -3299,6 +3299,93 @@ gdn_state_reg_kernel(const float* __restrict__ qkv, const float* __restrict__ de
     gdn_state_reg_body<PER>(qkv, decay, share, s, out, dim, n_head, k_heads, rows, snap, stride, snaps);
 }
 
+// gdn_state_reg_body with NC columns a warp (j .. j + NC - 1 of the same head): their walks are independent and
+// interleave, and they share the token's query and key reads.  Each column's products and sums are gdn_state_reg_body's,
+// in its order, so the result is the same bits.  On an RX 5700 XT (HIP, gfx1010) Qwen4-35B-A3B's 30 GDN layers' scans of
+// a 6,000-token prompt took 386-405 ms with two columns a warp and 8 a block, 769 ms with one and 32 (gdn_step_impl()).
+template <int PER, int NC>
+__global__ void __launch_bounds__(1024)
+gdn_state_multi_kernel(const float* __restrict__ qkv, const float* __restrict__ decay, const float* __restrict__ share,
+                       float* __restrict__ s, float* __restrict__ out, int dim, int n_head, int k_heads, int rows,
+                       float* __restrict__ snap, size_t stride, unsigned snaps) {
+    const int nw = int(blockDim.x / WARP), per_head = dim / (NC * nw);
+    const int h = blockIdx.x / per_head, hk = h % k_heads;
+    const int j = ((blockIdx.x % per_head) * nw + int(threadIdx.x / WARP)) * NC;   // this warp's columns: j .. j + NC - 1
+    const int lane = threadIdx.x & (WARP - 1);
+    const size_t keys = size_t(dim) * k_heads, d_inner = size_t(dim) * n_head, row_n = 2 * keys + d_inner;
+    const size_t mine = (size_t(h) * dim + j) * dim;   // column u's state at mine + u * dim
+    float c[NC][PER];
+#pragma unroll
+    for (int u = 0; u < NC; ++u)
+#pragma unroll
+        for (int k = 0; k < PER; ++k) c[u][k] = s[mine + size_t(u) * dim + lane + k * WARP];
+    float qa[PER], ka[PER], va[NC], da = 0.0f, sa = 0.0f;
+    auto fetch = [&](int row, float* q, float* kk, float* v, float& dc, float& sh) {
+        const float* x = qkv + size_t(row) * row_n;
+#pragma unroll
+        for (int k = 0; k < PER; ++k) {
+            q[k] = x[size_t(hk) * dim + lane + k * WARP];
+            kk[k] = x[keys + size_t(hk) * dim + lane + k * WARP];
+        }
+#pragma unroll
+        for (int u = 0; u < NC; ++u) v[u] = x[2 * keys + size_t(h) * dim + j + u];
+        dc = decay[size_t(row) * n_head + h];
+        sh = share[size_t(row) * n_head + h];
+    };
+#pragma unroll
+    for (int u = 0; u < NC; ++u) va[u] = 0.0f;
+    if (rows > 0) fetch(0, qa, ka, va, da, sa);
+    for (int row = 0; row < rows; ++row) {
+        float qb[PER], kb[PER], vb[NC], db = 0.0f, sb = 0.0f;
+#pragma unroll
+        for (int u = 0; u < NC; ++u) vb[u] = 0.0f;
+        if (row + 1 < rows) fetch(row + 1, qb, kb, vb, db, sb);
+        float sk[NC];
+#pragma unroll
+        for (int u = 0; u < NC; ++u) {
+            sk[u] = 0.0f;
+#pragma unroll
+            for (int k = 0; k < PER; ++k) sk[u] = __fmaf_rn(__fmul_rn(da, c[u][k]), ka[k], sk[u]);
+        }
+#pragma unroll
+        for (int o = WARP / 2; o > 0; o >>= 1)   // warp_sum() of each, interleaved
+#pragma unroll
+            for (int u = 0; u < NC; ++u) sk[u] += __shfl_xor_sync(0xffffffff, sk[u], o, WARP);
+        float d[NC], ov[NC];
+#pragma unroll
+        for (int u = 0; u < NC; ++u) d[u] = __fmul_rn(__fsub_rn(va[u], sk[u]), sa), ov[u] = 0.0f;
+        float* m = snap_of(snap, stride, snaps, row);
+#pragma unroll
+        for (int k = 0; k < PER; ++k) {
+            const int i = lane + k * WARP;
+#pragma unroll
+            for (int u = 0; u < NC; ++u) {
+                const float n = __fmaf_rn(da, c[u][k], __fmul_rn(ka[k], d[u]));
+                c[u][k] = n;
+                if (m) m[mine + size_t(u) * dim + i] = n;
+                ov[u] = __fmaf_rn(n, qa[k], ov[u]);
+            }
+        }
+#pragma unroll
+        for (int o = WARP / 2; o > 0; o >>= 1)
+#pragma unroll
+            for (int u = 0; u < NC; ++u) ov[u] += __shfl_xor_sync(0xffffffff, ov[u], o, WARP);
+        if (lane == 0)
+#pragma unroll
+            for (int u = 0; u < NC; ++u) out[size_t(row) * d_inner + size_t(h) * dim + j + u] = ov[u];
+#pragma unroll
+        for (int k = 0; k < PER; ++k) qa[k] = qb[k], ka[k] = kb[k];
+#pragma unroll
+        for (int u = 0; u < NC; ++u) va[u] = vb[u];
+        da = db, sa = sb;
+    }
+#pragma unroll
+    for (int u = 0; u < NC; ++u)
+#pragma unroll
+        for (int k = 0; k < PER; ++k) s[mine + size_t(u) * dim + lane + k * WARP] = c[u][k];
+}
+
+
 // The state's update for each sequence of a step, blockIdx.y the sequence: gdn_state_reg_kernel's code (PER > 0) or
 // gdn_state_kernel's on its rows and state.
 template <int PER>
@@ -3522,6 +3609,16 @@ void* blas_create(void* stream) {
 
 void blas_destroy(void* blas) {
     if (blas) cublasDestroy((cublasHandle_t) blas);
+}
+
+void blas_set_workspace(void* blas, void* ws, size_t bytes) {
+#if !defined(STRATA_USE_HIP)
+    if (blas && ws && bytes > 0) {
+        blas_ck(cublasSetWorkspace((cublasHandle_t) blas, ws, bytes), "cublasSetWorkspace");
+    }
+#else
+    (void) blas, (void) ws, (void) bytes;
+#endif
 }
 
 void gemv_f32(const float* w, const float* x, float* y, int n_in, int n_out, int rows_per_x, int rows, void* stream) {
@@ -4063,20 +4160,24 @@ __global__ void bell_ring_kernel(const void* const* __restrict__ slots, const in
                                  uint32_t* seq) {
     __shared__ int jobs;
     if (threadIdx.x == 0) {
-        int j = 0;
-        for (int t = 0; t < rows && j < kBellJobs; ++t) {
-            for (int u = 0; u < n_used && j < kBellJobs; ++u) {
-                const int k = t * n_used + u;
-                const int e = ids[k];
-                if (e >= 0 && e < n_expert && !slots[e] && u < skip_from) {
-                    bell->e[j] = e;
-                    bell->row[j] = t;
-                    bell->w[j] = w[k];
-                    ++j;
+        if (bell_peek(&bell->abort)) {
+            jobs = 0;
+        } else {
+            int j = 0;
+            for (int t = 0; t < rows && j < kBellJobs; ++t) {
+                for (int u = 0; u < n_used && j < kBellJobs; ++u) {
+                    const int k = t * n_used + u;
+                    const int e = ids[k];
+                    if (e >= 0 && e < n_expert && !slots[e] && u < skip_from) {
+                        bell->e[j] = e;
+                        bell->row[j] = t;
+                        bell->w[j] = w[k];
+                        ++j;
+                    }
                 }
             }
+            jobs = j;
         }
-        jobs = j;
     }
     __syncthreads();
     if (jobs == 0) {
@@ -4092,7 +4193,8 @@ __global__ void bell_ring_kernel(const void* const* __restrict__ slots, const in
         bell->n = jobs;
         bell->rows = rows;
         __threadfence_system();
-        const uint32_t s = ++seq[0];
+        uint32_t s = ++seq[0];
+        if (s == 0) s = ++seq[0];
         bell_poke(&bell->ring, s);
         __threadfence_system();
         seq[1] = s;
@@ -4135,55 +4237,65 @@ __global__ void bell_ring_defer_kernel(const void* const* __restrict__ slots, co
                                        int n, int rows, ExpertBell* bell, uint32_t* seq) {
     __shared__ int s_n_imm, s_n_def;
     __shared__ uint32_t s_ring;
+    // Keep staging arrays in shared memory (only thread 0 touches them before __syncthreads())
+    // so kBellJobs = 128 does not inflate the kernel's per-thread local stack frame.
+    __shared__ int e_all[kBellJobs], r_all[kBellJobs], rk_all[kBellJobs];
+    __shared__ float w_all[kBellJobs];
+    __shared__ uint8_t is_def[kBellJobs];
     if (threadIdx.x == 0) {
-        int e_all[kBellJobs], r_all[kBellJobs], rk_all[kBellJobs];
-        float w_all[kBellJobs];
-        int total_m = 0;
-        for (int t = 0; t < rows && total_m < kBellJobs; ++t) {
-            for (int u = 0; u < n_used && total_m < kBellJobs; ++u) {
-                const int k = t * n_used + u;
-                const int e = ids[k];
-                if (e >= 0 && e < n_expert && !slots[e] && u < skip_from) {
-                    e_all[total_m] = e;
-                    r_all[total_m] = t;
-                    rk_all[total_m] = u;
-                    w_all[total_m] = w[k];
-                    ++total_m;
-                }
-            }
-        }
-        int n_imm = 0, n_def = 0;
-        uint8_t is_def[kBellJobs];
-        for (int i = 0; i < total_m; ++i) {
-            bool d = defer_from < n_used;
-            for (int j = 0; j < total_m && d; ++j)
-                if (e_all[j] == e_all[i] && rk_all[j] < defer_from) d = false;
-            is_def[i] = d ? 1 : 0;
-            if (d) ++n_def;
-            else ++n_imm;
-        }
-        s_n_imm = n_imm;
-        s_n_def = n_def;
-        if (total_m > 0) {
-            uint32_t s = ++seq[0];
-            if (s == 0) s = ++seq[0];
-            s_ring = s;
-            BellDeferSlot& ds = bell->dslot[s & 1u];
-            int pi = 0, pd = n_imm;
-            for (int i = 0; i < total_m; ++i) {
-                const int p = is_def[i] ? pd++ : pi++;
-                ds.e[p] = e_all[i];
-                ds.row[p] = r_all[i];
-                ds.w[p] = w_all[i];
-            }
-            ds.layer = layer;
-            ds.n_imm = n_imm;
-            ds.n_def = n_def;
-            ds.rows = rows;
-        } else {
+        if (bell_peek(&bell->abort)) {
+            s_n_imm = 0;
+            s_n_def = 0;
             s_ring = 0;
             seq[1] = 0;
             seq[3] = 0;
+        } else {
+            int total_m = 0;
+            for (int t = 0; t < rows && total_m < kBellJobs; ++t) {
+                for (int u = 0; u < n_used && total_m < kBellJobs; ++u) {
+                    const int k = t * n_used + u;
+                    const int e = ids[k];
+                    if (e >= 0 && e < n_expert && !slots[e] && u < skip_from) {
+                        e_all[total_m] = e;
+                        r_all[total_m] = t;
+                        rk_all[total_m] = u;
+                        w_all[total_m] = w[k];
+                        ++total_m;
+                    }
+                }
+            }
+            int n_imm = 0, n_def = 0;
+            for (int i = 0; i < total_m; ++i) {
+                bool d = defer_from < n_used;
+                for (int j = 0; j < total_m && d; ++j)
+                    if (e_all[j] == e_all[i] && rk_all[j] < defer_from) d = false;
+                is_def[i] = d ? 1 : 0;
+                if (d) ++n_def;
+                else ++n_imm;
+            }
+            s_n_imm = n_imm;
+            s_n_def = n_def;
+            if (total_m > 0) {
+                uint32_t s = ++seq[0];
+                if (s == 0) s = ++seq[0];
+                s_ring = s;
+                BellDeferSlot& ds = bell->dslot[s & 1u];
+                int pi = 0, pd = n_imm;
+                for (int i = 0; i < total_m; ++i) {
+                    const int p = is_def[i] ? pd++ : pi++;
+                    ds.e[p] = e_all[i];
+                    ds.row[p] = r_all[i];
+                    ds.w[p] = w_all[i];
+                }
+                ds.layer = layer;
+                ds.n_imm = n_imm;
+                ds.n_def = n_def;
+                ds.rows = rows;
+            } else {
+                s_ring = 0;
+                seq[1] = 0;
+                seq[3] = 0;
+            }
         }
     }
     __syncthreads();
@@ -5563,6 +5675,12 @@ static void gdn_step_impl(float* qkv, float* alpha, float* beta, const float* dt
     if (dim % WARP != 0 || dim > 256) throw std::invalid_argument("gdn_step: a head of 32 to 256 values, in 32s");
     const size_t row_n = (2 * size_t(k_heads) + n_head) * dim;
     const int gates = rows * n_head, columns = std::min(dim, 1024 / WARP);   // a block's columns: a warp each
+#if defined(__HIP_PLATFORM_AMD__)
+    // HIP: the scan two columns a warp, 8 a block (gdn_state_multi_kernel: the same bits).  STRATA_GDN_PAIR=0: as before.
+    static const bool pairs = [] { const char* v = std::getenv("STRATA_GDN_PAIR"); return !(v && v[0] == '0'); }();
+#else
+    constexpr bool pairs = false;
+#endif
     gdn_norm_kernel<<<rows * k_heads, dim, 0, cs(stream)>>>(qkv, dim, k_heads, row_n, norm_eps);
     gdn_gates_kernel<<<grid(gates, 256), 256, 0, cs(stream)>>>(alpha, beta, dt, a, n_head, gates);
     const int blocks = n_head * ((dim + columns - 1) / columns), threads = columns * WARP;
@@ -5572,7 +5690,13 @@ static void gdn_step_impl(float* qkv, float* alpha, float* beta, const float* dt
                                                                           rows, snap, stride, sn); break;
     case 2: gdn_state_reg_kernel<2><<<blocks, threads, 0, cs(stream)>>>(qkv, alpha, beta, s, out, dim, n_head, k_heads,
                                                                           rows, snap, stride, sn); break;
-    case 4: gdn_state_reg_kernel<4><<<blocks, threads, 0, cs(stream)>>>(qkv, alpha, beta, s, out, dim, n_head, k_heads,
+    case 4:
+        if (pairs && dim % 16 == 0) {
+            gdn_state_multi_kernel<4, 2><<<n_head * (dim / 16), 8 * WARP, 0, cs(stream)>>>(qkv, alpha, beta, s, out, dim, n_head,
+                                                                                          k_heads, rows, snap, stride, sn);
+            break;
+        }
+        gdn_state_reg_kernel<4><<<blocks, threads, 0, cs(stream)>>>(qkv, alpha, beta, s, out, dim, n_head, k_heads,
                                                                           rows, snap, stride, sn); break;
     case 8: gdn_state_reg_kernel<8><<<blocks, threads, 0, cs(stream)>>>(qkv, alpha, beta, s, out, dim, n_head, k_heads,
                                                                           rows, snap, stride, sn); break;
@@ -5674,6 +5798,11 @@ void coreset_mask(float* logits, int n_expert, int n_used, int rows, float share
     if (n_expert % WARP != 0 || n_expert > 1024) throw std::invalid_argument("coreset_mask: 32 to 1024 experts, in 32s");
     coreset_mask_kernel<<<1, n_expert, 2 * size_t(n_expert) * sizeof(float), cs(stream)>>>(logits, n_expert, n_used,
                                                                                          rows, share);
+}
+
+bool& poly_pdl_scope() {
+    static thread_local bool on = false;
+    return on;
 }
 
 }  // namespace strata::poly

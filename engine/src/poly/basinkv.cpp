@@ -125,19 +125,22 @@ BasinKvFootprint basinkv_estimate_footprint(const BasinKvConfig& cfg) noexcept {
     // FP16 hot slab: K and V, [W * B, H_kv, D] per layer
     fp.gpu_hot_kv_bytes = L * 2u * W * B * Hk * D * sizeof(uint16_t);
 
-    // GPU block summary index
+    // GPU block summary index. Only layers at or above `summary_first_layer` keep one: trunk layers
+    // under --basinkv-qsa are scored with the model's own indexer and never read the summary.
+    const size_t Ls = static_cast<size_t>(std::max<int32_t>(0, L - std::min<int32_t>(L, cfg.summary_first_layer)));
     if (cfg.index_mode == BasinIndexMode::kSphereInt4) {
-        fp.gpu_index_bytes = L * Hk * M * (D / 2u + sizeof(float) + 2u * sizeof(uint16_t)) + D * sizeof(float);
+        fp.gpu_index_bytes = Ls * Hk * M * (D / 2u + sizeof(float) + 2u * sizeof(uint16_t)) + D * sizeof(float);
     } else {
-        fp.gpu_index_bytes = L * Hk * M * (2u * D + 2u * sizeof(float)) + L * 2u * Hk * D * sizeof(float);
+        fp.gpu_index_bytes = Ls * Hk * M * (2u * D + 2u * sizeof(float)) + Ls * 2u * Hk * D * sizeof(float);
     }
 
-    // Metadata: page tables, LRS, transfer plans, q_staging, scores scratch
+    // Metadata: page tables, LRS, transfer plans, q_staging, optional per-layer external scores, scores scratch
     const size_t per_layer_meta =
         Hk * W * (sizeof(int32_t) + sizeof(int64_t)) +             // gpu_to_cpu + last_selected_step
         Hk * M * sizeof(int32_t) +                                 // cpu_to_gpu
         Hk * plan_cap * (2u * sizeof(int32_t) + sizeof(uint8_t)) + // src/dst/valid plan (sized for cap_override <= 64)
         Hq * D * sizeof(float) +                                   // q_staging
+        (cfg.external_scores ? Hk * M * sizeof(float) : 0u) +      // per-layer external score plane (--basinkv-qsa)
         64u;                                                       // device scalars
     const size_t shared_meta = Hk * M * sizeof(float);      // shared scores scratch
     fp.gpu_meta_bytes  = L * per_layer_meta + shared_meta;
@@ -196,6 +199,13 @@ void BasinKvPool::append_decode_token_f32(int32_t, const float*, const float*, i
     throw std::runtime_error("BasinKV is not supported on this backend");
 }
 void BasinKvPool::submit_lookahead_f32(int32_t, const float*, void*, int32_t) {
+    throw std::runtime_error("BasinKV is not supported on this backend");
+}
+float* BasinKvPool::external_scores_buffer(int32_t) const noexcept { return nullptr; }
+void BasinKvPool::submit_select_from_scores(int32_t, const float*, void*, int32_t) {
+    throw std::runtime_error("BasinKV is not supported on this backend");
+}
+void basinkv_qsa_reduce_blocks(const float*, int32_t, float*, int32_t, int32_t, int32_t, int32_t, void*) {
     throw std::runtime_error("BasinKV is not supported on this backend");
 }
 void BasinKvPool::append_decode_token_graph_f32(int32_t, const float*, const float*, const long long*, void*) {

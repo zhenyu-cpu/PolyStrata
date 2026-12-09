@@ -269,14 +269,8 @@ void Inkling2::load_geometry() {
         }
     }
 #if !defined(STRATA_GPU_METAL)
-    // Turing's prompt products on the int8 kernel that Ampere and newer take by default (i8_mma.cuh), only with
-    // --prompt-int8: on Turing it gave the same most likely token as the halves at 560 of 576 steps (97.2%), under
-    // the 97.8% a default change needs, so the halves and cuBLAS stay Turing's default.  On AMD's RDNA3 / RDNA4 the
-    // kernel is the default and --no-prompt-int8 turns it off.  STRATA_PF_I8MMA=0 turns the kernel off on every card.
-#if defined(STRATA_USE_HIP)
-    if (opt_.prompt_int8 >= 0)   // on AMD the int8 kernel is the default: only --no-prompt-int8 (or --prompt-int8) says
-#endif
-        kernels::gemm_iq_i8_turing(opt_.prompt_int8 == 1);
+    // Engine::load() handles --prompt-int8 / --no-prompt-int8 (gemm_iq_i8_turing + Turing expert_tiles_) for Inkling 2,
+    // Gemma 4, and Qwen4. Here Inkling 2 enables its additional per-type int8 prefill opt-ins.
     // STRATA_PREFILL_IQ1S=int8: IQ1_S (UD-Q2_K_XL's gate|up in 6 layers) on the int8 prompt kernel, as the file's
     // other types are on Ampere and newer (i8_mma.cuh: activations int8 a 32 values).  Opt-in: on a 302-token prompt
     // it cost more KL a matrix than those types do.  Unset or =fp16: the FP16 kernel, as before.  Other models never
@@ -297,16 +291,6 @@ void Inkling2::load_geometry() {
     // types are (on Turing with --prompt-int8).  Other models never ask, so their Q2_0 rows of that kind stay on the
     // FP16 kernel.
     kernels::gemm_iq_i8_allow(42, true);
-    // On Turing, int8 products on (--prompt-int8): a prompt batch's cached experts in a launch a class of rows
-    // (Engine::expert_tiles_), the same numbers in fewer launches; STRATA_POLY_EXPERT_TILES=0: a launch a run of slots
-    // again.  Not from Ampere on, where the runs' launches were not measured slower.
-    if (const char* v = std::getenv("STRATA_POLY_EXPERT_TILES"); !(v && v[0] == '0') && opt_.prompt_int8 == 1) {
-        int dev = 0, major = 0, minor = 0;
-        if (cudaGetDevice(&dev) == cudaSuccess &&
-            cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess)
-            expert_tiles_ = major == 7 && minor >= 5;
-    }
 #endif
     // --kv fp8: the attention caches in FP8 E4M3 with a scale a row's head, about half the bytes of fp16, as Strata
     // v0.2.19's Inkling engine has them on small cards (ink_cuda_backend.cu): at 32K tokens the eight full-attention
@@ -754,6 +738,12 @@ void Inkling2::ds_open() {
     ds_new_dspark_ = !ds2_ && ds_file_->find("markov_w2.weight") != nullptr;
     need(arch && arch->s == "dflash" && (ds2_ || ds_file_->find("markov_w1.weight")),
          "general.architecture dflash, markov_w1 or selector_hidden");
+#if defined(STRATA_GPU_SYCL)
+    // DSpark's kernels (ds_markov_*, ds_pick, ds_head_pick, ds_mix, ds_block_in) are not on SYCL yet: say so here,
+    // not with the first block's guess, where unported.cpp would end a running server
+    if (!ds2_)
+        throw std::runtime_error(opt_.draft_model + ": a DSpark drafter; on SYCL only the DFlash2 drafter runs yet");
+#endif
     const auto key = [&](const char* k) {
         const MetaValue* v = ds_file_->get(std::string("dflash.") + k);
         need(v != nullptr, std::string("dflash.") + k);
@@ -2533,7 +2523,8 @@ bool Inkling2::project(const Block& B, const float* const* x, int n, bool quanti
         }
     }
 #endif
-    if (n > 1 || !kOneType) {   // a window's: each input quantized once, in one launch, as lin() quantizes it
+    // a window's: each input quantized once, in one launch, as lin() quantizes it
+    const auto window_way = [&] {
         if (!quantized) kernels::native_quantize_q8_1_many(xs, qs, nx, n_embd_ * n, st_);
 #if defined(STRATA_GPU_METAL)
         gpu::metal::ParallelScope par(static_cast<gpu::Stream>(st_));
@@ -2560,7 +2551,8 @@ bool Inkling2::project(const Block& B, const float* const* x, int n, bool quanti
         }
 #endif
         return true;
-    }
+    };
+    if (n > 1 || !kOneType) return window_way();
 #if !defined(STRATA_GPU_METAL)
     // the five, then the sink's (input 0) and a full layer's taps (inputs 1 and 2) where they are to join
     const Dev* all[8] = {w[0], w[1], w[2], w[3], w[4]};
@@ -2602,7 +2594,41 @@ bool Inkling2::project(const Block& B, const float* const* x, int n, bool quanti
         return true;
     }
 #endif
+#if defined(STRATA_GPU_SYCL)
+    // On SYCL a token's go the window's way where no one launch takes them: lin() alone quantizes its own input
+    // (mmvq.cpp, at icpx's default floating-point model), and a window's rows take what the norms' launch quantized
+    // (inkling.cpp, at -fp-model=precise), whose xi / d rounded a value at a half the other way now and then.  A token
+    // at a time then did not give a checked window token's bits, and drafting moved an answer's token (Arc B390,
+    // UD-Q2_K_XL and GSQ-RCO-IQ3_S, one of four 512-token requests each).  Where all but one of the five take one
+    // launch (GSQ-RCO-IQ3_S's relative-position matrices are BF16), those four go in it and the fifth alone, as lin()
+    // gives it in a window's way too (at n = 1 lin_pair() pairs no quantized matrix with a float one).
+    if (mixed) {
+        kernels::NativeMmvqMany m{};
+        int types[5], rest = -1, c = 0;
+        for (int i = 0; i < 5; ++i) {
+            if (w[i]->type == kTypeF32 || w[i]->type == kTypeBF16 || w[i]->scale != 1.0f) {
+                if (rest >= 0) return window_way();
+                rest = i;
+                continue;
+            }
+            m.w[c] = w[i]->p;
+            m.x_q8_1[c] = qs[slot[from[i]]];
+            m.y[c] = y[i];
+            m.n_out[c] = w[i]->n_out;
+            types[c++] = (int) w[i]->type;
+        }
+        m.count = c;
+        if (rest >= 0 && kernels::native_mmvq_mixed_fits(types, m, n_embd_)) {
+            if (!quantized) kernels::native_quantize_q8_1_many(xs, qs, nx, n_embd_, st_);
+            kernels::native_mmvq_mixed(types, m, n_embd_, st_);
+            lin(*w[rest], x[from[rest]], y[rest], 1, qs[slot[from[rest]]]);
+            return true;
+        }
+    }
+    return window_way();
+#else
     return false;   // lin() quantizes its own (on Metal not reached: a window's block above takes every call)
+#endif
 }
 
 // The three controllers of a later pass's attention inputs for a few tokens, each step one launch for the three
