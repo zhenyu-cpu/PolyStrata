@@ -155,11 +155,13 @@ function Ensure-Model {
     }
     if ($Plan) { Write-Host "[plan] start model: $($Config.Name) on port $($Config.Port)"; return $true }
     Write-Host "Starting $($Config.Name) on port $($Config.Port) in this window ..."
-    Push-Location -LiteralPath $Term
+    $env:PYTHONUNBUFFERED = '1'
+    $arguments = @('-u', $Server, '--engine', 'strata', '--config', $Config.Path, '--port', ([string] $Config.Port))
+    $proc = Start-Process -FilePath $PythonExe -ArgumentList $arguments -WorkingDirectory $Term -NoNewWindow -PassThru
     try {
-        & $PythonExe $Server --engine strata --config $Config.Path --port ([string] $Config.Port)
+        $proc.WaitForExit()
     } finally {
-        Pop-Location
+        if (-not $proc.HasExited) { taskkill /PID $proc.Id /T /F | Out-Null }
     }
     return $true
 }
