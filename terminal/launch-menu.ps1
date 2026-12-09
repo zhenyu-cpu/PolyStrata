@@ -150,7 +150,7 @@ function Ensure-Model {
     }
     $conn = Get-NetTCPConnection -LocalPort $Config.Port -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($conn) {
-        Write-Host "A server is already listening on port $($Config.Port); using it." -ForegroundColor Yellow
+        Write-Host "Port $($Config.Port) is already in use by PID $($conn.OwningProcess). No new model was started. Use S in the menu to stop the existing server." -ForegroundColor Yellow
         return $true
     }
     if ($Plan) { Write-Host "[plan] start model: $($Config.Name) on port $($Config.Port)"; return $true }
@@ -159,9 +159,13 @@ function Ensure-Model {
     $arguments = @('-u', $Server, '--engine', 'strata', '--config', $Config.Path, '--port', ([string] $Config.Port))
     $proc = Start-Process -FilePath $PythonExe -ArgumentList $arguments -WorkingDirectory $Term -NoNewWindow -PassThru
     try {
+        $null = $proc.Handle
         $proc.WaitForExit()
     } finally {
         if (-not $proc.HasExited) { taskkill /PID $proc.Id /T /F | Out-Null }
+    }
+    if ($proc.ExitCode -ne 0) {
+        throw "Model server exited with code $($proc.ExitCode). See the output above."
     }
     return $true
 }
@@ -196,4 +200,4 @@ if ($Start -ge 1) {
 $mi = Select-From $configs (Get-RecommendedConfig $configs) 'Choose a model' -AllowStop
 if ($mi -lt 0) { return }
 $model = $configs[$mi]
-if (-not (Ensure-Model $model)) { Read-Host 'Press Enter' | Out-Null }
+Ensure-Model $model | Out-Null
