@@ -5,6 +5,11 @@ $Term = $PSScriptRoot
 $Root = Split-Path -Parent $Term
 $Server = Join-Path $Term 'serve\server.py'
 $Runner = Join-Path $Term 'run-selected-config.bat'
+$PythonExe = 'C:\Users\admin\AppData\Local\Python\pythoncore-3.15-64\python.exe'
+if (-not (Test-Path -LiteralPath $PythonExe)) {
+    $cmd = Get-Command python -ErrorAction SilentlyContinue
+    $PythonExe = if ($cmd) { $cmd.Source } else { 'python' }
+}
 
 # Agent CLIs the launcher checks for and can open.  A missing one is shown as not found and is never run.
 $ToolNames = @('omp', 'opencode', 'codex', 'claude', 'gemini', 'aider', 'cursor-agent', 'qwen')
@@ -150,7 +155,12 @@ function Ensure-Model {
     }
     if ($Plan) { Write-Host "[plan] start model: $($Config.Name) on port $($Config.Port)"; return $true }
     Write-Host "Starting $($Config.Name) on port $($Config.Port) in this window ..."
-    & $Runner $Config.Path ([string] $Config.Port)
+    Push-Location -LiteralPath $Term
+    try {
+        & $PythonExe $Server --engine strata --config $Config.Path --port ([string] $Config.Port)
+    } finally {
+        Pop-Location
+    }
     return $true
 }
 
