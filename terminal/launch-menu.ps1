@@ -149,48 +149,9 @@ function Ensure-Model {
         return $true
     }
     if ($Plan) { Write-Host "[plan] start model: $($Config.Name) on port $($Config.Port)"; return $true }
-    Start-Process -FilePath $Runner -ArgumentList @($Config.Path, [string] $Config.Port) -WorkingDirectory $Term
-    Write-Host "Starting $($Config.Name) on port $($Config.Port) ..."
-    for ($i = 0; $i -lt 180; $i++) {
-        Start-Sleep -Seconds 1
-        if (Get-NetTCPConnection -LocalPort $Config.Port -State Listen -ErrorAction SilentlyContinue) {
-            Write-Host 'Model server is ready.' -ForegroundColor Green
-            return $true
-        }
-        if ($i % 10 -eq 9) { Write-Host "  still loading ($($i + 1) s) ..." }
-    }
-    Write-Host 'Timed out waiting for the model server.' -ForegroundColor Red
-    return $false
-}
-
-function Start-Agent {
-    param($Agent, $Config)
-    if (-not $Agent.Available) {
-        Write-Host "'$($Agent.Name)' is not in PATH. Install it first." -ForegroundColor Red
-        return
-    }
-    $provider = Get-Provider $Config
-    $modelId = "$provider/$($Config.ModelName)"
-    $baseUrl = "http://127.0.0.1:$($Config.Port)/v1"
-    if ($Plan) {
-        $command = if ($Agent.Name -eq 'omp') { "Set-Location -LiteralPath '$Root'; omp --model '$modelId'" }
-                   else { "Set-Location -LiteralPath '$Root'; `$env:OPENAI_BASE_URL='$baseUrl'; `$env:OPENAI_API_KEY='local'; `$env:OPENAI_MODEL='$($Config.ModelName)'; $($Agent.Name)" }
-        Write-Host "[plan] agent: $command"
-        return
-    }
-    Push-Location -LiteralPath $Root
-    try {
-        if ($Agent.Name -eq 'omp') {
-            & $Agent.Name --model $modelId
-        } else {
-            $env:OPENAI_BASE_URL = $baseUrl
-            $env:OPENAI_API_KEY = 'local'
-            $env:OPENAI_MODEL = $Config.ModelName
-            & $Agent.Name
-        }
-    } finally {
-        Pop-Location
-    }
+    Write-Host "Starting $($Config.Name) on port $($Config.Port) in this window ..."
+    & $Runner $Config.Path ([string] $Config.Port)
+    return $true
 }
 
 $configs = @(Get-Configs)
@@ -219,12 +180,8 @@ if ($Start -ge 1) {
     return
 }
 
-# Guided flow: model, then agent, then start the agent with that model.
+# Guided flow: choose a model, then run its server in this window.
 $mi = Select-From $configs (Get-RecommendedConfig $configs) 'Choose a model' -AllowStop
 if ($mi -lt 0) { return }
 $model = $configs[$mi]
-if (-not (Ensure-Model $model)) { Read-Host 'Press Enter' | Out-Null; return }
-
-$chosenTool = $tools[(Get-RecommendedTool $tools) - 1]
-Start-Agent $chosenTool $model
-Read-Host 'Press Enter to close the launcher' | Out-Null
+if (-not (Ensure-Model $model)) { Read-Host 'Press Enter' | Out-Null }
