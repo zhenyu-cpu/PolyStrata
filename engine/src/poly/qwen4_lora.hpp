@@ -1,11 +1,12 @@
-// src/poly/qwen4_lora.hpp - Runtime loader for Hugging Face PEFT LoRA adapters on Qwen4's full-attention layers.
+// src/poly/qwen4_lora.hpp - Runtime loader for Hugging Face PEFT LoRA adapters on Qwen4's attention projections.
 //
 // The adapter is the ordinary PEFT layout (`adapter_config.json` + `adapter_model.safetensors`), the same files
 // vLLM serves with `--enable-lora`.  Qwen4's full-attention layers keep `q_proj`, `k_proj`, `v_proj` and `o_proj`
 // as four plain matrices, so a low-rank branch `y += scale * B (A x)` runs beside the quantized base product:
 // the base weights are never rewritten and the delta stays in F32, so nothing is quantized a second time.
 //
-// Only what such an adapter can target is accepted: rank/alpha from the config, the four projections, F32 or BF16
+// Only what such an adapter can target is accepted: rank/alpha from the config, ten projections (full attention's
+// q/k/v/o, the Gated Delta Net's in_proj_qkv/in_proj_z/out_proj, the shared expert's gate/up/down), F32 or BF16
 // payloads, no DoRA / rsLoRA / fan-in-fan-out.  A shape that disagrees with the model fails at load.
 #pragma once
 
@@ -35,6 +36,9 @@ struct Qwen4LoraLayer {
     Qwen4LoraMatrix q, k, v, o;   ///< self_attn's four projections
     Qwen4LoraMatrix gdno;         ///< linear_attn.out_proj (Gated Delta Net's output projection)
     Qwen4LoraMatrix shd;          ///< mlp.shared_expert.down_proj
+    Qwen4LoraMatrix gdnqkv;         ///< linear_attn.in_proj_qkv (the fused attn_qkv_gate's first conv_dim rows)
+    Qwen4LoraMatrix gdnz;           ///< linear_attn.in_proj_z (the fused attn_qkv_gate's remaining d_inner rows)
+    Qwen4LoraMatrix shgate, shup;   ///< mlp.shared_expert.gate_proj / up_proj, either side of the shared swiglu
 };
 
 /// The modules an adapter may target, in the order of Qwen4LoraLayer's fields.  Anything else is refused: a
@@ -42,10 +46,12 @@ struct Qwen4LoraLayer {
 inline const char* const* qwen4_lora_modules() {
     static const char* const kModules[] = {".self_attn.q_proj",  ".self_attn.k_proj", ".self_attn.v_proj",
                                            ".self_attn.o_proj",  ".linear_attn.out_proj",
-                                           ".mlp.shared_expert.down_proj"};
+                                           ".mlp.shared_expert.down_proj", ".linear_attn.in_proj_qkv",
+                                           ".linear_attn.in_proj_z", ".mlp.shared_expert.gate_proj",
+                                           ".mlp.shared_expert.up_proj"};
     return kModules;
 }
-inline constexpr int kQwen4LoraModules = 6;
+inline constexpr int kQwen4LoraModules = 10;
 
 struct Qwen4Lora {
     std::string path;
@@ -278,7 +284,11 @@ inline Qwen4Lora load_qwen4_lora(const std::string& raw) {
                                : which == 2 ? &L.v
                                : which == 3 ? &L.o
                                : which == 4 ? &L.gdno
-                                            : &L.shd;
+                               : which == 5 ? &L.shd
+                               : which == 6 ? &L.gdnqkv
+                               : which == 7 ? &L.gdnz
+                               : which == 8 ? &L.shgate
+                                            : &L.shup;
         *slot = std::move(m);
     }
     if (out.layers.empty())

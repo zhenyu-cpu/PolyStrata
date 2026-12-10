@@ -2073,6 +2073,10 @@ void Qwen4::lora_upload() {
     lora_o_.assign(n_all, LoraProj{});
     lora_gdno_.assign(n_all, LoraProj{});
     lora_shd_.assign(n_all, LoraProj{});
+    lora_gdnqkv_.assign(n_all, LoraProj{});
+    lora_gdnz_.assign(n_all, LoraProj{});
+    lora_shgate_.assign(n_all, LoraProj{});
+    lora_shup_.assign(n_all, LoraProj{});
     const int n_q = 2 * n_head_ * head_dim_;
     const int n_kv = n_kv_ * head_dim_;
     const int rank = lora_.rank;
@@ -2119,6 +2123,11 @@ void Qwen4::lora_upload() {
         any |= up(L.o, n_head_ * head_dim_, n_embd_, lora_o_[(size_t) il], "o_proj", 0);
         any |= up(L.gdno, d_inner_, n_embd_, lora_gdno_[(size_t) il], "linear_attn.out_proj", 1);
         any |= up(L.shd, n_ff_shexp_, n_embd_, lora_shd_[(size_t) il], "mlp.shared_expert.down_proj", 2);
+        any |= up(L.gdnqkv, n_embd_, conv_dim_, lora_gdnqkv_[(size_t) il], "linear_attn.in_proj_qkv", 1);
+        any |= up(L.gdnz, n_embd_, d_inner_, lora_gdnz_[(size_t) il], "linear_attn.in_proj_z", 1);
+        any |= up(L.shgate, n_embd_, n_ff_shexp_, lora_shgate_[(size_t) il],
+                  "mlp.shared_expert.gate_proj", 2);
+        any |= up(L.shup, n_embd_, n_ff_shexp_, lora_shup_[(size_t) il], "mlp.shared_expert.up_proj", 2);
         if (lora_shd_[(size_t) il].on()) lora_shd_on_ = true;
         if (any) ++applied;
     }
@@ -2171,6 +2180,34 @@ void Qwen4::lora_gdn(const Block& B, int n) {
     if (!lora_on_) return;
     const size_t il = (size_t) (&B - blocks_.data());
     if (il < lora_gdno_.size()) lora_apply(lora_gdno_[il], gated_, ao_, n);
+}
+
+bool Qwen4::lora_gdn_in_on(const Block& B) const {
+    if (!lora_on_) return false;
+    const size_t il = (size_t) (&B - blocks_.data());
+    return (il < lora_gdnqkv_.size() && lora_gdnqkv_[il].on()) ||
+           (il < lora_gdnz_.size() && lora_gdnz_[il].on());
+}
+
+// The Gated Delta Net's fused input projection, split in two: in_proj_qkv fills proj_ (the conv input, conv_dim
+// wide) and in_proj_z fills z_ (d_inner wide), both on xn_.  Applied only on gdn()'s split path, where the fused
+// attn_qkv_gate product has been split into those two contiguous buffers (or was made as two separate products).
+void Qwen4::lora_gdn_in(const Block& B, int n) {
+    if (!lora_on_) return;
+    const size_t il = (size_t) (&B - blocks_.data());
+    if (il >= lora_gdnqkv_.size()) return;
+    lora_apply(lora_gdnqkv_[il], xn_, proj_, n);
+    lora_apply(lora_gdnz_[il], xn_, z_, n);
+}
+
+// The shared expert's gate and up: on xn_ into g_/u_, added before the swiglu reads them, whichever form
+// (float rows, or rows quantized for the down product) the swiglu then makes.
+void Qwen4::lora_shared_gateup(int il, int n) {
+    if (!lora_on_ || il < 0) return;
+    const size_t i = (size_t) il;
+    if (i >= lora_shgate_.size()) return;
+    lora_apply(lora_shgate_[i], xn_, g_, n);
+    lora_apply(lora_shup_[i], xn_, u_, n);
 }
 
 // The shared expert's down: on h_ (the swiglu rows) into fo_, before the shared expert's gate scales it.
@@ -2271,7 +2308,9 @@ void Qwen4::gdn(Block& B, CacheSlot& S, int n) {
     // Fast fused decode/verify path (n < 16, merged qkv_gate + beta_alpha, s_dim == 128, single sequence):
     // replaces 2x q4_split_2d + conv4_silu + gdn_norm + gdn_gates + gdn_state + gdn_out + B.wo Q8_1 quant
     // (8 launches -> 3 launches, eliminating 150 launches/step and all intermediate split/quant DRAM traffic).
-    if (!rows_of_ && B.wqkv_gate.p && B.beta_alpha.p && s_dim_ == 128 && n < 16) {
+    // A block whose adapter changes in_proj_qkv/in_proj_z skips both fused paths below: its branch is added on
+    // the split path, where in_proj_qkv/in_proj_z are the two contiguous buffers proj_/z_.
+    if (!lora_gdn_in_on(B) && !rows_of_ && B.wqkv_gate.p && B.beta_alpha.p && s_dim_ == 128 && n < 16) {
         const Dev* ws[2] = {&B.wqkv_gate, &B.beta_alpha};
         float* ys[2] = {qkv_gate_, beta_alpha_};
         if (!lin_mixed(ws, ys, 2, n)) {
@@ -2311,7 +2350,7 @@ void Qwen4::gdn(Block& B, CacheSlot& S, int n) {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
     // Opt-in NInfer-style fused chunk-16 GDN prompt recurrence (STRATA_POLY_GDN_PROMPT=1): reads qkv_gate_ and
     // beta_alpha_ directly (skipping both q4_split_2d launches) and reuses dead qkv_ as scratch (0 extra VRAM).
-    if (!rows_of_ && !recording_ && !snap_bits_ && n >= 16 && q4_gdn_prompt_enabled()) {
+    if (!lora_gdn_in_on(B) && !rows_of_ && !recording_ && !snap_bits_ && n >= 16 && q4_gdn_prompt_enabled()) {
         const float* qkv_src = B.wqkv_gate.p ? qkv_gate_ : proj_;
         const int qkv_str = B.wqkv_gate.p ? (conv_dim_ + d_inner_) : conv_dim_;
         const float* z_src = B.wqkv_gate.p ? (qkv_gate_ + conv_dim_) : z_;
@@ -2331,13 +2370,14 @@ void Qwen4::gdn(Block& B, CacheSlot& S, int n) {
 #endif
 
     if (B.wqkv_gate.p) {
-        if (n == 1) {
+        if (n == 1 && !lora_gdn_in_on(B)) {
             proj = qkv_gate_;
             z = qkv_gate_ + conv_dim_;
         } else {
             q4_split_2d(qkv_gate_, proj_, z_, conv_dim_, d_inner_, n, st_);
         }
     }
+    lora_gdn_in(B, n);
     if (B.beta_alpha.p) {
         // CRITICAL: ssm_beta_alpha.weight stores beta FIRST [0..v_heads-1], alpha SECOND [v_heads..2*v_heads-1]!
         if (n == 1) {
@@ -4200,6 +4240,7 @@ void Qwen4::moe_shared(const Layer& L, int il, int n) {
     const Dev* ws[2] = {&L.sh_gate, &L.sh_up};
     float* ys[2] = {g_, u_};
     if (!lin_mixed(ws, ys, 2, n)) lin_pair(L.sh_gate, L.sh_up, xn_, g_, u_, n, xq_);
+    lora_shared_gateup(il, n);
     const bool q_down = !lora_shd_on_ && L.sh_down.p && L.sh_down.type != kTypeF32 && L.sh_down.type != kTypeBF16 &&
                         !(mmq_ && n >= kStageRows && Mmq::fits((int) L.sh_down.type, L.sh_down.n_out, L.sh_down.n_in)) &&
                         (n_ff_shexp_ % 32 == 0);
@@ -4215,6 +4256,7 @@ void Qwen4::moe_shared(const Layer& L, int il, int n) {
     if (!moe_sum_later(n)) mul_sigmoid(fo_, sg_, n_embd_, n, 1, true, st_);
 #else
     lin_pair(L.sh_gate, L.sh_up, xn_, g_, u_, n, xq_);
+    lora_shared_gateup(il, n);
     const bool q_down = !lora_shd_on_ && (!std::isfinite(clamp_shexp_[(size_t) il]) || clamp_shexp_[(size_t) il] <= 0.f) &&
                         n < kStageRows && L.sh_down.p &&
                         L.sh_down.type != kTypeF32 && L.sh_down.type != kTypeBF16 && (n_ff_shexp_ % 32 == 0);

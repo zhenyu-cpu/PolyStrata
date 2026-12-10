@@ -463,7 +463,7 @@ private:
     float *score_ = nullptr, *awork_ = nullptr, *q8w_ = nullptr, *sg_ = nullptr;
     float* cache_b_ = nullptr;   ///< --cache-bias: each layer's pick bias for the card (slots_moved())
 
-    // --lora: a PEFT adapter's low-rank branch beside the full-attention projections (lora_upload()).
+    // --lora: a PEFT adapter's low-rank branch beside the attention / shared-expert projections (lora_upload()).
     struct LoraProj {
         Dev a, b;        ///< A [rank, n_in], B [n_out, rank] in F32
         int n_out = 0;
@@ -473,6 +473,8 @@ private:
     bool lora_on_ = false;
     std::vector<LoraProj> lora_q_, lora_k_, lora_v_, lora_o_;   ///< by block index; empty off
     std::vector<LoraProj> lora_gdno_, lora_shd_;   ///< linear_attn.out_proj, mlp.shared_expert.down_proj
+    std::vector<LoraProj> lora_gdnqkv_, lora_gdnz_;   ///< linear_attn.in_proj_qkv / in_proj_z, on xn_ into proj_/z_
+    std::vector<LoraProj> lora_shgate_, lora_shup_;   ///< mlp.shared_expert.gate_proj / up_proj, on xn_ into g_/u_
     bool lora_shd_on_ = false;                     ///< the shared expert's down has a branch: its swiglu rows must stay floats
     float* lora_t_ = nullptr;      ///< buf_rows_ * rank: A x
     float* lora_tmp_ = nullptr;    ///< a row chunk of B (A x)
@@ -483,6 +485,9 @@ private:
     void lora_kv(const Block& B, int n);      ///< k_proj/v_proj of one full-attention layer, on xn_ into kraw_/v_
     void lora_o(const Block& B, int n);       ///< o_proj of one full-attention layer, on the gated att_ into ao_
     void lora_gdn(const Block& B, int n);     ///< linear_attn.out_proj of one GDN layer, on gated_ into ao_
+    bool lora_gdn_in_on(const Block& B) const;   ///< this GDN block carries an in_proj_qkv/in_proj_z branch
+    void lora_gdn_in(const Block& B, int n);     ///< linear_attn.in_proj_qkv/in_proj_z of one GDN layer, on xn_ into proj_/z_
+    void lora_shared_gateup(int il, int n);     ///< mlp.shared_expert.gate/up, on xn_ into g_/u_, before the swiglu
     void lora_shared(int il, int n);          ///< mlp.shared_expert.down_proj, on the shared expert's h_ into fo_
     size_t score_floats_ = 0, work_halves_ = 0;
     bool fattn_ = false, fdec_ = false;
