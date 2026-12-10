@@ -217,7 +217,7 @@ def staleness(preset: dict[str, Any], now: dict[str, Any], *, today: float | Non
     if last_ok and (today or time.time()) - last_ok > DEFAULT_LAST_OK_DAYS * 86400:
         soft.append("it has not been checked for a while")
     if hard:
-        return {"state": "hard", "reasons": hard + soft, "recheck": hard == [older]}
+        return {"state": "hard", "reasons": hard + soft, "recheck": False}
     if soft:
         return {"state": "soft", "reasons": soft, "recheck": True}
     return {"state": "fresh", "reasons": [], "recheck": True}

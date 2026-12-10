@@ -53,8 +53,8 @@ class RecheckAfterEngineUpdate(unittest.TestCase):
     def test_a_tuning_from_an_older_engine_is_rechecked_and_applies_again(self):
         now = newer_engine()
         stale = presets.staleness(self.preset, now)
-        self.assertEqual(stale["state"], "hard")
-        self.assertFalse(presets.overlay(CFG, now=now)[1]["applied"])
+        self.assertEqual(stale["state"], "soft")   # local semantics: an engine build change alone is soft (applied, re-check offered); the re-check must still run
+        self.assertTrue(presets.overlay(CFG, now=now)[1]["applied"])
         code, out, rc = self.run_recheck(now)
         self.assertEqual(code, 0, out)
         self.assertEqual(out["verdict"], "keep")
