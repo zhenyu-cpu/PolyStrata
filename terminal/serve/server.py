@@ -376,6 +376,7 @@ from serve import oomd_pacer  # noqa: E402
 from serve import lastrun  # noqa: E402
 from serve import hy4_kind  # noqa: E402
 from serve import hy4_dialect  # noqa: E402
+from serve import minicpm5_dialect  # noqa: E402
 from serve.webfiles import subtree_file as web_subtree_file  # noqa: E402
 from strata_control import engine_component  # noqa: E402
 from strata_control import tls  # noqa: E402
@@ -12036,6 +12037,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                        else "qwen4" if svc.qwen4 else None)
         if svc.hy4:
             svc._force_text = hy4_dialect.force_text
+        elif svc.parser_cls.__name__ == "MiniCPM5OutputParser":
+            svc._force_text = minicpm5_dialect.force_text
         requested = cfg.get("parallel")
         if requested is None:
             args = cfg.get("args", [])

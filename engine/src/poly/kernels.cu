@@ -1529,7 +1529,7 @@ __global__ void head_norm_rope_kernel(const float* __restrict__ x, int x_stride,
     float ss = 0.0f;
     for (int i = threadIdx.x; i < dim; i += blockDim.x) ss += xr[i] * xr[i];
     ss = block_sum(ss, part);
-    const float scale = 1.0f / sqrtf(ss / float(dim) + eps);
+    const float scale = eps < 0.0f ? 1.0f : 1.0f / sqrtf(ss / float(dim) + eps);   // eps < 0: rope only, no norm (minicpm5_moe)
     const int tok = blockIdx.x / heads;
     // at_stride: a row of its own sequence, its turn at[tok * at_stride] (head_norm_rope_rows())
     const float own = at_stride ? float(at[size_t(tok) * at_stride]) : float((at ? *at : pos) + tok);
