@@ -7,6 +7,7 @@
 #include "gguf_types.hpp"
 #include "mmq.hpp"
 #include "q35_scratch_arena.hpp"
+#include "qsa_host_runs.hpp"
 #include "qwen4_kernels.hpp"
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
 #include "qwen4_gr_fused.hpp"
@@ -3236,6 +3237,10 @@ void Qwen4::attn_stream_qsa(Block& B, CacheSlot& CS, int, int64_t pos, int n, co
                             const float* idx_q, const float* idx_pool) {
     const int ring = kv_ring();
     const bool q8 = codes_read();
+    static const bool group_host_rows = [] {
+        const char* v = std::getenv("STRATA_POLY_QSA_HOST_RUNS");
+        return v && std::strcmp(v, "1") == 0;
+    }();
     const int top_blocks = qsa_top_blocks(B.idx_block);
     const int max_blocks = (int) ((pos + n) / B.idx_block);
     const int q_chunk = std::max(1, std::min(n, (int) (score_floats_ / std::max(1, max_blocks))));
@@ -3309,12 +3314,21 @@ void Qwen4::attn_stream_qsa(Block& B, CacheSlot& CS, int, int64_t pos, int n, co
                 dequant_q4_to_q8(S.k_q4, S.k_codes, S.k_scales, (int) kv_stride, cnt, st_);
                 dequant_q4_to_q8(S.v_q4, S.v_codes, S.v_scales, (int) kv_stride, cnt, st_);
             } else if (opt_.kv_format == KvFmt::kQ8_0) {
-                for (int j = 0; j < cnt; ++j) {
-                    const size_t c = (size_t) ids[j];
-                    std::memcpy((uint8_t*) h_qsa_k_ + (size_t) j * crow, (const uint8_t*) CS.h_k_codes + c * crow, crow);
-                    std::memcpy((uint8_t*) h_qsa_ks_ + (size_t) j * srow, (const uint8_t*) CS.h_k_scales + c * srow, srow);
-                    std::memcpy((uint8_t*) h_qsa_v_ + (size_t) j * crow, (const uint8_t*) CS.h_v_codes + c * crow, crow);
-                    std::memcpy((uint8_t*) h_qsa_vs_ + (size_t) j * srow, (const uint8_t*) CS.h_v_scales + c * srow, srow);
+                if (group_host_rows) {
+                    for_qsa_host_run(ids, cnt, [&](size_t dst, size_t src, size_t rows) {
+                        std::memcpy((uint8_t*) h_qsa_k_ + dst * crow, (const uint8_t*) CS.h_k_codes + src * crow, rows * crow);
+                        std::memcpy((uint8_t*) h_qsa_ks_ + dst * srow, (const uint8_t*) CS.h_k_scales + src * srow, rows * srow);
+                        std::memcpy((uint8_t*) h_qsa_v_ + dst * crow, (const uint8_t*) CS.h_v_codes + src * crow, rows * crow);
+                        std::memcpy((uint8_t*) h_qsa_vs_ + dst * srow, (const uint8_t*) CS.h_v_scales + src * srow, rows * srow);
+                    });
+                } else {
+                    for (int j = 0; j < cnt; ++j) {
+                        const size_t c = (size_t) ids[j];
+                        std::memcpy((uint8_t*) h_qsa_k_ + (size_t) j * crow, (const uint8_t*) CS.h_k_codes + c * crow, crow);
+                        std::memcpy((uint8_t*) h_qsa_ks_ + (size_t) j * srow, (const uint8_t*) CS.h_k_scales + c * srow, srow);
+                        std::memcpy((uint8_t*) h_qsa_v_ + (size_t) j * crow, (const uint8_t*) CS.h_v_codes + c * crow, crow);
+                        std::memcpy((uint8_t*) h_qsa_vs_ + (size_t) j * srow, (const uint8_t*) CS.h_v_scales + c * srow, srow);
+                    }
                 }
                 ck(cudaMemcpyAsync(S.k_codes, h_qsa_k_, (size_t) cnt * crow, cudaMemcpyHostToDevice, cs(st_)), "qsa kc");
                 ck(cudaMemcpyAsync(S.k_scales, h_qsa_ks_, (size_t) cnt * srow, cudaMemcpyHostToDevice, cs(st_)), "qsa ks");
